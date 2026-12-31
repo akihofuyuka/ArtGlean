@@ -1,0 +1,186 @@
+@import "tailwindcss";
+@import "vue-sonner/style.css";
+@import "photoswipe/style.css";
+
+:root {
+  --md-surface: #f6f8fc;
+  --md-surface-container-low: #ffffff;
+  --md-surface-container: #eef2fa;
+  --md-surface-container-high: #e4ebf7;
+  --md-primary: #3b67c7;
+  --md-primary-hover: #3157ad;
+  --md-primary-container: #dae6ff;
+  --md-on-primary-container: #112d63;
+  --md-secondary-container: #e3eff3;
+  --md-on-surface: #1b1e28;
+  --md-on-surface-variant: #555f73;
+  --md-outline-variant: #d6deec;
+}
+
+html,
+body,
+#app {
+  min-height: 100%;
+  background-color: var(--md-surface);
+  color: var(--md-on-surface);
+  font-family:
+    'Inter',
+    'PingFang SC',
+    'Microsoft YaHei UI',
+    system-ui,
+    -apple-system,
+    sans-serif;
+}
+
+.safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/* PhotoSwipe v5 Material You thumb-zone bottom dock & immersive tap controls */
+.pswp__top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: max(0.35rem, env(safe-area-inset-top)) 8px 0;
+}
+
+.pswp__counter {
+  margin-right: auto !important;
+  flex-shrink: 0;
+  font-size: 13px !important;
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .pswp__button--zoom {
+    display: none !important;
+  }
+}
+
+.pswp__artglean-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 12px max(0.85rem, env(safe-area-inset-bottom));
+  background: linear-gradient(to top, rgba(17, 24, 39, 0.72), rgba(17, 24, 39, 0.35) 70%, transparent);
+  pointer-events: auto;
+  transition: opacity 200ms ease, transform 200ms ease;
+}
+
+.pswp:not(.pswp--ui-visible) .pswp__artglean-dock {
+  opacity: 0;
+  transform: translateY(16px);
+  pointer-events: none;
+}
+
+.pswp__artglean-caption-drawer {
+  width: min(94vw, 600px);
+  max-height: 28vh;
+  overflow-y: auto;
+  border-radius: 1rem;
+  background: rgba(255, 255, 255, 0.94);
+  color: #1b1e28;
+  padding: 0.75rem 0.95rem;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: 0 10px 28px rgba(17, 45, 99, 0.22);
+  backdrop-filter: blur(14px);
+}
+
+.pswp__artglean-meta-row {
+  max-width: min(94vw, 600px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.92);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.pswp__artglean-path-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  user-select: text;
+}
+
+.pswp__artglean-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: min(94vw, 480px);
+  padding: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(214, 222, 236, 0.95);
+  box-shadow: 0 10px 28px rgba(17, 45, 99, 0.24);
+  backdrop-filter: blur(16px);
+}
+
+.pswp__artglean-dock-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: none;
+  background: transparent;
+  color: #1b1e28;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, opacity 150ms ease;
+}
+
+.pswp__artglean-dock-btn svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.pswp__artglean-dock-btn:hover:not(:disabled) {
+  background: #eef2fa;
+}
+
+.pswp__artglean-dock-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.pswp__artglean-dock-btn.is-primary {
+  background: #3b67c7;
+  color: #ffffff;
+}
+
+.pswp__artglean-dock-btn.is-primary:hover {
+  background: #3157ad;
+}
+
+.pswp__artglean-dock-btn.is-saved {
+  background: #e3f3ec;
+  color: #15573e;
+}
+
+.pswp__artglean-dock-btn.is-ignored {
+  background: #fdf5e6;
+  color: #734a08;
+}
+
+.pswp__artglean-dock-btn.is-active {
+  background: #dae6ff;
+  color: #112d63;
+}

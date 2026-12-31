@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend builds
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/keystore.properties
+src-tauri/gen/android/tauri.settings.gradle
+src-tauri/gen/apple/build/
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+
+# Local runtime data & secrets (never commit cookies or personal exports)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+cookies*.txt
+cookies*.json
+.env
+.env.*
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

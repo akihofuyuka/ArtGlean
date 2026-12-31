@@ -1,0 +1,377 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{AppError, AppResult};
+use crate::net::classify_reqwest_error;
+
+/// Compiled-in fallback X GraphQL configuration so the app always works offline or on first boot.
+pub const EMBEDDED_X_GRAPHQL_CONFIG: &str =
+    include_str!("../../../resources/x_graphql_config.json");
+
+const REMOTE_CACHE_FILENAME: &str = "x_graphql_remote_cache.json";
+const MANUAL_OVERRIDE_FILENAME: &str = "x_graphql_manual_override.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct XGraphqlConfig {
+    pub version: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    pub api_base_url: String,
+    pub bearer_token: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    pub endpoints: XEndpointsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct XEndpointsConfig {
+    pub user_media: XEndpointSpec,
+    pub user_by_screen_name: XEndpointSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct XEndpointSpec {
+    pub query_id: String,
+    pub operation_name: String,
+    #[serde(default)]
+    pub default_variables: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub features: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub field_toggles: BTreeMap<String, bool>,
+}
+
+impl XGraphqlConfig {
+    pub fn embedded_default() -> Self {
+        serde_json::from_str(EMBEDDED_X_GRAPHQL_CONFIG)
+            .expect("bundled resources/x_graphql_config.json must be valid JSON")
+    }
+
+    pub fn from_json_str(raw: &str) -> AppResult<Self> {
+        let parsed: Self = serde_json::from_str(raw).map_err(|e| AppError::InvalidInput {
+            message: format!("X GraphQL 配置 JSON 格式不正确: {e}"),
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> AppResult<()> {
+        if self.version.trim().is_empty() {
+            return Err(AppError::InvalidInput {
+                message: "X 配置缺少 version 字段".to_string(),
+            });
+        }
+        if !self.api_base_url.starts_with("http://") && !self.api_base_url.starts_with("https://") {
+            return Err(AppError::InvalidInput {
+                message: format!("X 配置 api_base_url 无效: {}", self.api_base_url),
+            });
+        }
+        if self.bearer_token.trim().is_empty() {
+            return Err(AppError::InvalidInput {
+                message: "X 配置缺少 bearer_token".to_string(),
+            });
+        }
+        validate_endpoint("user_media", &self.endpoints.user_media)?;
+        validate_endpoint("user_by_screen_name", &self.endpoints.user_by_screen_name)?;
+        Ok(())
+    }
+}
+
+fn validate_endpoint(label: &str, spec: &XEndpointSpec) -> AppResult<()> {
+    if spec.query_id.trim().is_empty() {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 endpoints.{label}.query_id 不能为空"),
+        });
+    }
+    if spec.operation_name.trim().is_empty() {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 endpoints.{label}.operation_name 不能为空"),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum XConfigSource {
+    ManualOverride,
+    RemoteCache,
+    EmbeddedFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct XConfigSnapshot {
+    pub config: XGraphqlConfig,
+    pub source: XConfigSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+}
+
+#[derive(Debug)]
+struct ConfigLayers {
+    embedded: XGraphqlConfig,
+    remote_cache: Option<XGraphqlConfig>,
+    manual_override: Option<XGraphqlConfig>,
+    remote_url: Option<String>,
+}
+
+impl ConfigLayers {
+    fn snapshot(&self) -> XConfigSnapshot {
+        if let Some(ref manual) = self.manual_override {
+            return XConfigSnapshot {
+                config: manual.clone(),
+                source: XConfigSource::ManualOverride,
+                remote_url: self.remote_url.clone(),
+            };
+        }
+        if let Some(ref remote) = self.remote_cache {
+            return XConfigSnapshot {
+                config: remote.clone(),
+                source: XConfigSource::RemoteCache,
+                remote_url: self.remote_url.clone(),
+            };
+        }
+        XConfigSnapshot {
+            config: self.embedded.clone(),
+            source: XConfigSource::EmbeddedFallback,
+            remote_url: self.remote_url.clone(),
+        }
+    }
+}
+
+/// Manages X GraphQL hot-updatable configuration with strict precedence:
+/// `ManualOverride` > `RemoteCache` > `EmbeddedFallback`.
+pub struct XConfigManager {
+    storage_dir: Option<PathBuf>,
+    layers: RwLock<ConfigLayers>,
+}
+
+impl XConfigManager {
+    /// Creates an in-memory manager initialized with the compiled-in fallback config.
+    pub fn embedded_only() -> Self {
+        let embedded = XGraphqlConfig::embedded_default();
+        Self {
+            storage_dir: None,
+            layers: RwLock::new(ConfigLayers {
+                embedded,
+                remote_cache: None,
+                manual_override: None,
+                remote_url: None,
+            }),
+        }
+    }
+
+    /// Loads cached remote config and manual override from `storage_dir`,
+    /// safely falling back to the embedded JSON if any file is absent or malformed.
+    pub fn load_from_dir(storage_dir: PathBuf, remote_url: Option<String>) -> Self {
+        let embedded = XGraphqlConfig::embedded_default();
+        let remote_cache = read_valid_config_file(&storage_dir.join(REMOTE_CACHE_FILENAME));
+        let manual_override = read_valid_config_file(&storage_dir.join(MANUAL_OVERRIDE_FILENAME));
+
+        Self {
+            storage_dir: Some(storage_dir),
+            layers: RwLock::new(ConfigLayers {
+                embedded,
+                remote_cache,
+                manual_override,
+                remote_url,
+            }),
+        }
+    }
+
+    pub fn current(&self) -> XConfigSnapshot {
+        self.layers
+            .read()
+            .expect("XConfigManager lock poisoned")
+            .snapshot()
+    }
+
+    /// Silently fetches and validates an updated X GraphQL JSON config from `remote_url`.
+    /// On network or schema errors, keeps the existing working config untouched.
+    pub async fn refresh_from_remote(
+        &self,
+        http: &Client,
+        remote_url: &str,
+    ) -> AppResult<XConfigSnapshot> {
+        let trimmed = remote_url.trim();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Err(AppError::InvalidInput {
+                message: format!("远端配置地址必须以 http:// 或 https:// 开头：{trimmed}"),
+            });
+        }
+
+        let resp = http
+            .get(trimmed)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(classify_reqwest_error)?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::NetworkProxy {
+                detail: format!("拉取远端 X 配置失败：HTTP {}", resp.status().as_u16()),
+            });
+        }
+
+        let body = resp.text().await.map_err(classify_reqwest_error)?;
+        let validated = XGraphqlConfig::from_json_str(&body)?;
+
+        if let Some(ref dir) = self.storage_dir {
+            write_config_file(&dir.join(REMOTE_CACHE_FILENAME), &validated)?;
+        }
+
+        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
+        guard.remote_cache = Some(validated);
+        guard.remote_url = Some(trimmed.to_string());
+        Ok(guard.snapshot())
+    }
+
+    /// Applies a user-supplied JSON override (highest priority) and persists it locally.
+    pub fn set_manual_override(&self, raw_json: &str) -> AppResult<XConfigSnapshot> {
+        let validated = XGraphqlConfig::from_json_str(raw_json)?;
+
+        if let Some(ref dir) = self.storage_dir {
+            write_config_file(&dir.join(MANUAL_OVERRIDE_FILENAME), &validated)?;
+        }
+
+        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
+        guard.manual_override = Some(validated);
+        Ok(guard.snapshot())
+    }
+
+    /// Removes any user manual override and falls back to remote cache or embedded config.
+    pub fn clear_manual_override(&self) -> AppResult<XConfigSnapshot> {
+        if let Some(ref dir) = self.storage_dir {
+            let path = dir.join(MANUAL_OVERRIDE_FILENAME);
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+
+        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
+        guard.manual_override = None;
+        Ok(guard.snapshot())
+    }
+}
+
+fn read_valid_config_file(path: &Path) -> Option<XGraphqlConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    XGraphqlConfig::from_json_str(&raw).ok()
+}
+
+fn write_config_file(path: &Path, config: &XGraphqlConfig) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pretty = serde_json::to_string_pretty(config).map_err(|e| AppError::Internal {
+        detail: format!("序列化 X 配置失败: {e}"),
+    })?;
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, pretty)?;
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::models::ProxyConfig;
+    use crate::net::build_http_client;
+
+    #[test]
+    fn embedded_fallback_config_is_valid() {
+        let cfg = XGraphqlConfig::embedded_default();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.endpoints.user_media.operation_name, "UserMedia");
+        assert_eq!(
+            cfg.endpoints.user_by_screen_name.operation_name,
+            "UserByScreenName"
+        );
+        assert!(!cfg.endpoints.user_media.features.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hot_update_precedence_and_corrupt_remote_rollback() {
+        let dir = tempdir().unwrap();
+        let manager = XConfigManager::load_from_dir(dir.path().to_path_buf(), None);
+
+        // 1. Starts with embedded fallback.
+        let initial = manager.current();
+        assert_eq!(initial.source, XConfigSource::EmbeddedFallback);
+        let original_qid = initial.config.endpoints.user_media.query_id.clone();
+
+        // 2. Fetch valid remote update -> switches to RemoteCache and persists to disk.
+        let mut remote_cfg = initial.config.clone();
+        remote_cfg.version = "2027.01.remote".into();
+        remote_cfg.endpoints.user_media.query_id = "REMOTE_NEW_QUERY_ID".into();
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/x_config_valid.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&remote_cfg))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/x_config_bad.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{not valid json"))
+            .mount(&server)
+            .await;
+
+        let http = build_http_client(&ProxyConfig::Disabled, Duration::from_secs(10)).unwrap();
+        let updated = manager
+            .refresh_from_remote(&http, &format!("{}/x_config_valid.json", server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(updated.source, XConfigSource::RemoteCache);
+        assert_eq!(
+            updated.config.endpoints.user_media.query_id,
+            "REMOTE_NEW_QUERY_ID"
+        );
+
+        // 3. Invalid remote response fails cleanly without overwriting cached working config.
+        assert!(manager
+            .refresh_from_remote(&http, &format!("{}/x_config_bad.json", server.uri()))
+            .await
+            .is_err());
+        assert_eq!(
+            manager.current().config.endpoints.user_media.query_id,
+            "REMOTE_NEW_QUERY_ID"
+        );
+
+        // 4. Manual override takes highest priority over remote cache.
+        let mut manual_cfg = remote_cfg.clone();
+        manual_cfg.endpoints.user_media.query_id = "MANUAL_OVERRIDE_ID".into();
+        let manual_json = serde_json::to_string(&manual_cfg).unwrap();
+        let after_manual = manager.set_manual_override(&manual_json).unwrap();
+        assert_eq!(after_manual.source, XConfigSource::ManualOverride);
+        assert_eq!(
+            after_manual.config.endpoints.user_media.query_id,
+            "MANUAL_OVERRIDE_ID"
+        );
+
+        // 5. Reloading from disk restores manual override; clearing drops back to remote cache.
+        let reloaded = XConfigManager::load_from_dir(dir.path().to_path_buf(), None);
+        assert_eq!(reloaded.current().source, XConfigSource::ManualOverride);
+
+        let cleared = reloaded.clear_manual_override().unwrap();
+        assert_eq!(cleared.source, XConfigSource::RemoteCache);
+        assert_eq!(
+            cleared.config.endpoints.user_media.query_id,
+            "REMOTE_NEW_QUERY_ID"
+        );
+        assert_ne!(original_qid, "REMOTE_NEW_QUERY_ID");
+    }
+}
