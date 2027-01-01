@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use crate::error::{AppError, AppResult};
 use crate::net::classify_reqwest_error;
@@ -91,11 +93,7 @@ impl XGraphqlConfig {
                 message: "X 配置缺少 version 字段".to_string(),
             });
         }
-        if !self.api_base_url.starts_with("http://") && !self.api_base_url.starts_with("https://") {
-            return Err(AppError::InvalidInput {
-                message: format!("X 配置 api_base_url 无效: {}", self.api_base_url),
-            });
-        }
+        validate_api_base_url(&self.api_base_url)?;
         if self.bearer_token.trim().is_empty() {
             return Err(AppError::InvalidInput {
                 message: "X 配置缺少 bearer_token".to_string(),
@@ -105,6 +103,43 @@ impl XGraphqlConfig {
         validate_endpoint("user_by_screen_name", &self.endpoints.user_by_screen_name)?;
         Ok(())
     }
+}
+
+fn validate_api_base_url(raw: &str) -> AppResult<()> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| AppError::InvalidInput {
+        message: format!("X 配置 api_base_url 无效: {raw}"),
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 api_base_url 必须使用 https://: {raw}"),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 api_base_url 不允许包含凭据信息: {raw}"),
+        });
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err(AppError::InvalidInput {
+                message: format!("X 配置 api_base_url 不允许使用非标准端口: {raw}"),
+            });
+        }
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com");
+    if !allowed {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 api_base_url 仅允许官方域名（x.com / twitter.com）: {raw}"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_endpoint(label: &str, spec: &XEndpointSpec) -> AppResult<()> {
@@ -181,6 +216,7 @@ impl ConfigLayers {
 pub struct XConfigManager {
     storage_dir: Option<PathBuf>,
     layers: RwLock<ConfigLayers>,
+    refresh_seq: AtomicU64,
 }
 
 impl XConfigManager {
@@ -195,6 +231,7 @@ impl XConfigManager {
                 manual_override: None,
                 remote_url: None,
             }),
+            refresh_seq: AtomicU64::new(0),
         }
     }
 
@@ -213,6 +250,7 @@ impl XConfigManager {
                 manual_override,
                 remote_url: normalize_custom_remote_url(remote_url),
             }),
+            refresh_seq: AtomicU64::new(0),
         }
     }
 
@@ -237,6 +275,8 @@ impl XConfigManager {
                 message: format!("远端配置地址必须以 http:// 或 https:// 开头：{fetch_url}"),
             });
         }
+
+        let seq = self.refresh_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
         let mut resp = http
             .get(&fetch_url)
@@ -280,11 +320,16 @@ impl XConfigManager {
         })?;
         let validated = XGraphqlConfig::from_json_str(&body)?;
 
+        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
+        if self.refresh_seq.load(Ordering::SeqCst) != seq {
+            // A newer refresh was initiated while this request was in flight; discard stale result.
+            return Ok(guard.snapshot());
+        }
+
         if let Some(ref dir) = self.storage_dir {
             write_config_file(&dir.join(REMOTE_CACHE_FILENAME), &validated)?;
         }
 
-        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
         guard.remote_cache = Some(validated);
         guard.remote_url = custom_url;
         Ok(guard.snapshot())
@@ -458,12 +503,31 @@ mod tests {
         assert!(mgr.current().remote_url.is_none());
     }
 
+    #[test]
+    fn validate_api_base_url_blocks_untrusted_hosts_and_schemes() {
+        assert!(validate_api_base_url("https://x.com/i/api").is_ok());
+        assert!(validate_api_base_url("https://api.x.com/i/api").is_ok());
+        assert!(validate_api_base_url("https://twitter.com/i/api").is_ok());
+        assert!(validate_api_base_url("https://api.twitter.com/i/api").is_ok());
+
+        assert!(validate_api_base_url("http://x.com/i/api").is_err());
+        assert!(validate_api_base_url("https://evil.com/i/api").is_err());
+        assert!(validate_api_base_url("https://x.com.evil.com/i/api").is_err());
+        assert!(validate_api_base_url("https://x.com:8443/i/api").is_err());
+        assert!(validate_api_base_url("https://user@x.com/i/api").is_err());
+    }
+
     #[tokio::test]
-    async fn refresh_from_remote_rejects_oversized_response() {
+    async fn refresh_from_remote_rejects_oversized_response_with_and_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
         let dir = tempdir().unwrap();
         let manager = XConfigManager::load_from_dir(dir.path().to_path_buf(), None);
-        let server = MockServer::start().await;
+        let http = build_http_client(&ProxyConfig::Disabled, Duration::from_secs(10)).unwrap();
 
+        // 1. With Content-Length header (wiremock).
+        let server = MockServer::start().await;
         let huge_body = "x".repeat(MAX_REMOTE_CONFIG_BYTES + 128);
         Mock::given(method("GET"))
             .and(path("/too_big.json"))
@@ -471,12 +535,46 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = build_http_client(&ProxyConfig::Disabled, Duration::from_secs(10)).unwrap();
         let err = manager
             .refresh_from_remote(&http, &format!("{}/too_big.json", server.uri()))
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::InvalidInput { .. }));
         assert_eq!(manager.current().source, XConfigSource::EmbeddedFallback);
+
+        // 2. Chunked streaming response WITHOUT Content-Length header.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let chunk = vec![b'a'; 64 * 1024];
+                let chunk_header = format!("{:x}\r\n", chunk.len());
+                // Send > 1 MiB in 64 KiB chunks.
+                for _ in 0..18 {
+                    if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                        || stream.write_all(&chunk).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let err = manager
+            .refresh_from_remote(&http, &format!("http://{addr}/chunked_too_big.json"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidInput { .. }));
+        assert_eq!(manager.current().source, XConfigSource::EmbeddedFallback);
+        let _ = server_task.await;
     }
 }

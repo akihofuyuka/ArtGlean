@@ -174,7 +174,7 @@ function isSentinelNearViewport(): boolean {
   const rect = el.getBoundingClientRect()
   // Ignore when detached/hidden inside KeepAlive (rect all zeros)
   if (rect.width === 0 && rect.height === 0 && rect.top === 0) return false
-  return rect.top <= window.innerHeight + PRELOAD_THRESHOLD_PX
+  return rect.bottom >= 0 && rect.top <= window.innerHeight + PRELOAD_THRESHOLD_PX
 }
 
 function maybeTriggerAutoLoad(fromUserScroll: boolean) {

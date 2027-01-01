@@ -605,6 +605,9 @@ async function handleClearOverride() {
           <p class="leading-relaxed text-[#555F73]">
             正常使用时无需修改，仅在 X 突然刷不出图时点下方按钮更新即可。
           </p>
+          <p v-if="remoteConfigUrl.trim()" class="truncate text-[11px] text-[#3B67C7]">
+            当前使用自定义订阅源（可在下方高级选项恢复官方地址）
+          </p>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
