@@ -8,6 +8,12 @@ use crate::models::Platform;
 use crate::storage::db::{map_sql_err, parse_platform_key, platform_key, Database};
 
 const SETTING_DOWNLOAD_ROOT_DIR: &str = "download_root_dir";
+const SETTING_DOWNLOAD_ROOT_HISTORY: &str = "download_root_history";
+const MAX_DOWNLOAD_ROOT_HISTORY: usize = 20;
+
+/// Marker stored as `saved_path` for deduplication records imported from WebDAV.
+/// Ensures untrusted remote paths are never read from the local filesystem.
+pub const REMOTE_SYNCED_SAVED_PATH: &str = "synced://remote";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +49,89 @@ impl Database {
         )
         .map_err(map_sql_err)?;
         Ok(())
+    }
+
+    /// Inserts a downloaded media record only when `(platform, media_id)` does not already exist.
+    /// Used by WebDAV pull sync so remote paths from another device never overwrite local `saved_path`.
+    pub fn insert_downloaded_media_if_absent(&self, rec: &DownloadedMediaRecord) -> AppResult<bool> {
+        let conn = self.conn.lock().expect("SQLite lock poisoned");
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO downloaded_media (
+                    platform, media_id, post_id, artist_id, original_url, saved_path, downloaded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    platform_key(rec.platform),
+                    &rec.media_id,
+                    &rec.post_id,
+                    &rec.artist_id,
+                    &rec.original_url,
+                    &rec.saved_path,
+                    rec.downloaded_at,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_downloaded_media(
+        &self,
+        platform: Platform,
+        media_id: &str,
+    ) -> AppResult<Option<DownloadedMediaRecord>> {
+        let conn = self.conn.lock().expect("SQLite lock poisoned");
+        conn.query_row(
+            "SELECT platform, media_id, post_id, artist_id, original_url, saved_path, downloaded_at
+             FROM downloaded_media
+             WHERE platform = ?1 AND media_id = ?2",
+            params![platform_key(platform), media_id],
+            |row| {
+                let p_str: String = row.get(0)?;
+                Ok(DownloadedMediaRecord {
+                    platform: parse_platform_key(&p_str),
+                    media_id: row.get(1)?,
+                    post_id: row.get(2)?,
+                    artist_id: row.get(3)?,
+                    original_url: row.get(4)?,
+                    saved_path: row.get(5)?,
+                    downloaded_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)
+    }
+
+    pub fn delete_downloaded_media(&self, platform: Platform, media_id: &str) -> AppResult<bool> {
+        let conn = self.conn.lock().expect("SQLite lock poisoned");
+        let changed = conn
+            .execute(
+                "DELETE FROM downloaded_media WHERE platform = ?1 AND media_id = ?2",
+                params![platform_key(platform), media_id],
+            )
+            .map_err(map_sql_err)?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_downloaded_media_batch(&self, keys: &[(Platform, String)]) -> AppResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("SQLite lock poisoned");
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM downloaded_media WHERE platform = ?1 AND media_id = ?2")
+                .map_err(map_sql_err)?;
+            for (platform, media_id) in keys {
+                removed += stmt
+                    .execute(params![platform_key(*platform), media_id])
+                    .map_err(map_sql_err)?;
+            }
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(removed)
     }
 
     pub fn is_media_downloaded(&self, platform: Platform, media_id: &str) -> AppResult<bool> {
@@ -136,8 +225,24 @@ impl Database {
         self.get_setting::<String>(SETTING_DOWNLOAD_ROOT_DIR)
     }
 
+    pub fn load_download_root_history(&self) -> Vec<String> {
+        self.get_setting::<Vec<String>>(SETTING_DOWNLOAD_ROOT_HISTORY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
     pub fn save_download_root_dir(&self, dir: &str) -> AppResult<()> {
-        self.set_setting(SETTING_DOWNLOAD_ROOT_DIR, &dir.trim().to_string())
+        let trimmed = dir.trim().to_string();
+        self.set_setting(SETTING_DOWNLOAD_ROOT_DIR, &trimmed)?;
+        if !trimmed.is_empty() {
+            let mut history = self.load_download_root_history();
+            history.retain(|item| !item.eq_ignore_ascii_case(&trimmed));
+            history.insert(0, trimmed);
+            history.truncate(MAX_DOWNLOAD_ROOT_HISTORY);
+            let _ = self.set_setting(SETTING_DOWNLOAD_ROOT_HISTORY, &history);
+        }
+        Ok(())
     }
 }
 
@@ -170,5 +275,15 @@ mod tests {
             .unwrap();
         assert_eq!(matched, vec!["1001_0".to_string()]);
         assert_eq!(db.list_download_history(20).unwrap().len(), 1);
+        assert!(db
+            .get_downloaded_media(Platform::Bilibili, "1001_0")
+            .unwrap()
+            .is_some());
+
+        assert!(db
+            .delete_downloaded_media(Platform::Bilibili, "1001_0")
+            .unwrap());
+        assert!(!db.is_media_downloaded(Platform::Bilibili, "1001_0").unwrap());
+        assert_eq!(db.list_download_history(20).unwrap().len(), 0);
     }
 }

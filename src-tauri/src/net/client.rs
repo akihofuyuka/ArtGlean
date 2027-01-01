@@ -79,18 +79,46 @@ fn validate_proxy_url(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Formats a concise transport error description without dumping huge query strings (e.g. GraphQL features).
+fn format_reqwest_brief(err: &reqwest::Error) -> String {
+    let target = err.url().map(|u| {
+        let host = u.host_str().unwrap_or("");
+        let path = u.path();
+        if path.is_empty() || path == "/" {
+            host.to_string()
+        } else {
+            format!("{host}{path}")
+        }
+    });
+
+    let mut root_msg = String::new();
+    let mut source = std::error::Error::source(err);
+    while let Some(s) = source {
+        root_msg = s.to_string();
+        source = s.source();
+    }
+
+    match (target, root_msg.is_empty()) {
+        (Some(t), false) => format!("{t} ({root_msg})"),
+        (Some(t), true) => t,
+        (None, false) => root_msg,
+        (None, true) => err.to_string(),
+    }
+}
+
 /// Converts a transport-level `reqwest::Error` into a user-friendly `AppError::NetworkProxy`.
 pub fn classify_reqwest_error(err: reqwest::Error) -> AppError {
+    let brief = format_reqwest_brief(&err);
     let detail = if err.is_timeout() {
-        format!("请求超时: {err}")
+        format!("请求超时: {brief}")
     } else if err.is_connect() {
-        format!("连接被拒绝或代理未启动: {err}")
+        format!("连接被拒绝或代理未启动: {brief}")
     } else if err.is_decode() {
         return AppError::ParseError {
-            detail: format!("响应体解码失败: {err}"),
+            detail: format!("响应体解码失败: {brief}"),
         };
     } else {
-        err.to_string()
+        brief
     };
 
     AppError::NetworkProxy { detail }

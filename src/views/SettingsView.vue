@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import {
   ChevronRight,
   Cloud,
@@ -10,7 +11,6 @@ import {
   Info,
   RotateCcw,
   Save,
-  UserCircle2,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import { pickDownloadFolder, resetDownloadRootDir } from '@/api/download'
@@ -22,8 +22,8 @@ import {
 } from '@/api/feed'
 import { getWebDavConfig, type WebDavConfig } from '@/api/sync'
 import AccountSheet from '@/components/auth/AccountSheet.vue'
-import AboutSheet from '@/components/settings/AboutSheet.vue'
 import WebDavSyncSheet from '@/components/settings/WebDavSyncSheet.vue'
+import AvatarImage from '@/components/ui/AvatarImage.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
@@ -32,6 +32,7 @@ import { copyTextToClipboard } from '@/composables/useAndroidBack'
 import { useAppStore } from '@/stores/app'
 import { normalizeAppError } from '@/types/error'
 import type { Platform, ProxyConfig } from '@/types/media'
+import AboutView from '@/views/AboutView.vue'
 
 const store = useAppStore()
 
@@ -53,6 +54,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateViewport)
 })
+onDeactivated(() => {
+  showingAbout.value = false
+})
 
 const sheetSide = computed<'bottom' | 'right'>(() => (isMobileViewport.value ? 'bottom' : 'right'))
 
@@ -62,13 +66,14 @@ const activeAccountPlatform = ref<Platform>('bilibili')
 const webdavSheetOpen = ref(false)
 const proxySheetOpen = ref(false)
 const xConfigSheetOpen = ref(false)
-const aboutSheetOpen = ref(false)
+const showingAbout = ref(false)
 const appVersion = __APP_VERSION__
 
 const webdavConfig = ref<WebDavConfig>({
   url: '',
   username: '',
   password: '',
+  includeDownloaded: false,
   includeCookies: false,
 })
 
@@ -77,7 +82,7 @@ const webdavConfigured = computed(() =>
 )
 
 const webdavHostSummary = computed(() => {
-  if (!webdavConfigured.value) return '多端同步画师、规则与已存记录'
+  if (!webdavConfigured.value) return '多端同步画师、规则与忽略记录'
   try {
     const u = new URL(webdavConfig.value.url.trim())
     const path = u.pathname.replace(/\/+$/, '')
@@ -144,8 +149,36 @@ function openAccountSheet(platform: Platform) {
   accountSheetOpen.value = true
 }
 
+async function handleOpenAbout() {
+  if (store.inTauri && !store.isMobile) {
+    try {
+      const openedWindow = await invoke<boolean>('open_about_window')
+      if (openedWindow) return
+    } catch {
+      // Fallback to in-app standalone About page if native window fails
+    }
+  }
+  showingAbout.value = true
+  window.scrollTo({ top: 0, behavior: 'auto' })
+}
+
 function accountSubtitle(platform: Platform): string {
   const st = store.accounts[platform]
+  if (platform === 'x') {
+    const handle = st.handle?.trim()
+    const uid = st.accountId?.trim()
+    if (handle) {
+      return uid ? `@${handle} · UID ${uid}` : `@${handle}`
+    }
+    if (uid) {
+      return `UID ${uid}`
+    }
+    if (st.displayName && !st.displayName.startsWith('X #')) {
+      return st.displayName
+    }
+    return '建议使用小号登录'
+  }
+
   if (st.displayName) {
     if (st.handle) return `${st.displayName} · @${st.handle}`
     if (st.accountId) return `${st.displayName} · UID ${st.accountId}`
@@ -153,10 +186,7 @@ function accountSubtitle(platform: Platform): string {
   }
   if (st.handle) return `@${st.handle}`
   if (st.accountId) return `UID ${st.accountId}`
-  if (platform === 'bilibili') {
-    return store.isMobile ? '支持 B 站 App 一键授权' : '支持扫码登录'
-  }
-  return '建议使用小号登录'
+  return store.isMobile ? '支持 B 站 App 一键授权' : '支持扫码登录'
 }
 
 async function handlePickFolder() {
@@ -199,6 +229,7 @@ async function handleSaveProxy() {
   savingProxy.value = true
   try {
     store.proxyConfig = await setProxyConfig(payload)
+    store.notifyAvatarsRefresh()
     toast.success('代理设置已保存')
     proxySheetOpen.value = false
   } catch (err) {
@@ -251,8 +282,12 @@ async function handleClearOverride() {
 </script>
 
 <template>
-  <div class="mx-auto w-full min-w-0 max-w-2xl space-y-5 overflow-x-hidden">
-    <h2 class="px-1 text-base font-semibold tracking-tight text-[#1B1E28]">设置</h2>
+  <div class="min-w-0 w-full">
+    <Transition name="subpage" mode="out-in">
+      <AboutView v-if="showingAbout" key="about" @back="showingAbout = false" />
+
+      <div v-else key="settings" class="mx-auto w-full min-w-0 max-w-2xl space-y-5 overflow-x-hidden">
+        <h2 class="px-1 text-base font-semibold tracking-tight text-[#1B1E28]">设置</h2>
 
     <!-- Group 1: Accounts -->
     <section class="space-y-1.5">
@@ -269,13 +304,11 @@ async function handleClearOverride() {
             <div
               class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-[#EEF2FA] text-[#3B67C7]"
             >
-              <img
-                v-if="store.accounts[platform].avatarUrl"
-                :src="store.proxiedAvatar(store.accounts[platform].avatarUrl)"
+              <AvatarImage
+                :src="store.accounts[platform].avatarUrl"
                 :alt="platform === 'bilibili' ? 'B 站' : 'X'"
-                class="h-full w-full object-cover"
+                icon-class="h-5 w-5"
               />
-              <UserCircle2 v-else class="h-5 w-5" />
             </div>
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2">
@@ -314,13 +347,13 @@ async function handleClearOverride() {
     <section class="space-y-1.5">
       <h3 class="px-2 text-xs font-medium text-[#555F73]">存储</h3>
       <div class="divide-y divide-[#EEF2FA] overflow-hidden rounded-3xl border border-[#DCE4F2] bg-white shadow-2xs">
-        <button
-          type="button"
-          class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-[#F8FAFE] active:bg-[#EEF2FA]"
-          :disabled="pickingFolder"
-          @click="handlePickFolder"
-        >
-          <div class="flex min-w-0 flex-1 items-center gap-3">
+        <div class="flex w-full min-w-0 items-center justify-between gap-2 px-4 py-3.5 transition hover:bg-[#F8FAFE]">
+          <button
+            type="button"
+            class="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
+            :disabled="pickingFolder"
+            @click="handlePickFolder"
+          >
             <div
               class="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#EEF2FA] text-[#3B67C7]"
             >
@@ -332,12 +365,40 @@ async function handleClearOverride() {
                 {{ store.downloadRootDir || '系统相册 · Pictures/ArtGlean' }}
               </p>
             </div>
+          </button>
+
+          <div class="flex shrink-0 items-center gap-1">
+            <button
+              v-if="store.downloadRootDir"
+              type="button"
+              class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[#555F73] transition hover:bg-[#EEF2FA] hover:text-[#1B1E28]"
+              title="复制路径"
+              aria-label="复制路径"
+              @click="handleCopyPath(store.downloadRootDir)"
+            >
+              <Copy class="h-3.5 w-3.5" />
+            </button>
+            <button
+              v-if="store.downloadLocation && !store.downloadLocation.isDefault"
+              type="button"
+              class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[#555F73] transition hover:bg-[#EEF2FA] hover:text-[#1B1E28]"
+              title="恢复默认保存位置"
+              aria-label="恢复默认保存位置"
+              @click="handleResetFolder"
+            >
+              <RotateCcw class="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex h-8 cursor-pointer items-center gap-0.5 rounded-full pl-2 pr-1 text-xs font-medium text-[#3B67C7] transition hover:bg-[#EEF2FA]"
+              :disabled="pickingFolder"
+              @click="handlePickFolder"
+            >
+              <span>{{ pickingFolder ? '选择中...' : '更改' }}</span>
+              <ChevronRight class="h-4 w-4 text-[#8A96AB]" />
+            </button>
           </div>
-          <div class="flex shrink-0 items-center gap-1 text-xs font-medium text-[#3B67C7]">
-            <span>{{ pickingFolder ? '选择中...' : '更改' }}</span>
-            <ChevronRight class="h-4 w-4 text-[#8A96AB]" />
-          </div>
-        </button>
+        </div>
 
         <button
           type="button"
@@ -362,38 +423,14 @@ async function handleClearOverride() {
           </div>
           <ChevronRight class="h-4 w-4 shrink-0 text-[#8A96AB]" />
         </button>
-
-        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-          <div class="flex items-center gap-1.5">
-            <Button
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2.5 text-xs text-[#555F73]"
-              @click="handleCopyPath(store.downloadRootDir)"
-            >
-              <Copy class="h-3.5 w-3.5" />
-              <span>复制路径</span>
-            </Button>
-            <Button
-              v-if="store.downloadLocation && !store.downloadLocation.isDefault"
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2.5 text-xs text-[#555F73]"
-              @click="handleResetFolder"
-            >
-              <RotateCcw class="h-3.5 w-3.5" />
-              <span>恢复默认</span>
-            </Button>
-          </div>
-          <span
-            v-if="!store.isMobile && store.dataRootDir"
-            class="max-w-[220px] truncate font-mono text-[11px] text-[#7B8499]"
-            :title="store.dataRootDir"
-          >
-            数据：{{ store.dataRootDir }}
-          </span>
-        </div>
       </div>
+      <p
+        v-if="!store.isMobile && store.dataRootDir"
+        class="truncate px-2 font-mono text-[11px] text-[#7B8499]"
+        :title="store.dataRootDir"
+      >
+        数据目录：{{ store.dataRootDir }}
+      </p>
     </section>
 
     <!-- Group 3: Network & Advanced -->
@@ -448,8 +485,8 @@ async function handleClearOverride() {
       <div class="overflow-hidden rounded-3xl border border-[#DCE4F2] bg-white shadow-2xs">
         <button
           type="button"
-          class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-[#F8FAFE] active:bg-[#EEF2FA]"
-          @click="aboutSheetOpen = true"
+          class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 px-4 py-3.5 text-left transition-all duration-150 hover:bg-[#F8FAFE] active:scale-[0.99] active:bg-[#EEF2FA]"
+          @click="handleOpenAbout"
         >
           <div class="flex min-w-0 flex-1 items-center gap-3">
             <div
@@ -482,9 +519,6 @@ async function handleClearOverride() {
       @updated="(cfg) => (webdavConfig = cfg)"
     />
 
-    <!-- Secondary About Sheet -->
-    <AboutSheet v-model:open="aboutSheetOpen" :side="sheetSide" />
-
     <!-- Secondary Proxy Sheet -->
     <Sheet v-model:open="proxySheetOpen" title="网络代理" :side="sheetSide">
       <div class="space-y-4">
@@ -497,7 +531,7 @@ async function handleClearOverride() {
             ] as const"
             :key="opt.id"
             type="button"
-            class="cursor-pointer rounded-full px-4 py-2 text-xs font-medium transition"
+            class="cursor-pointer rounded-full px-4 py-2 text-xs font-medium transition-all duration-200 ease-out active:scale-95"
             :class="
               proxyMode === opt.id
                 ? 'bg-[#DAE6FF] text-[#112D63]'
@@ -595,5 +629,7 @@ async function handleClearOverride() {
         </div>
       </div>
     </Sheet>
+      </div>
+    </Transition>
   </div>
 </template>

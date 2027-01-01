@@ -300,9 +300,12 @@ fn extract_draw_pics(major: &Value) -> (Vec<ExtractedPic>, String) {
 }
 
 fn parse_u32(v: Option<&Value>) -> Option<u32> {
-    v.and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&n| n > 0)
+    v.and_then(|val| {
+        val.as_u64()
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    })
+    .and_then(|n| u32::try_from(n).ok())
+    .filter(|&n| n > 0)
 }
 
 #[cfg(test)]

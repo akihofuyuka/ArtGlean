@@ -11,12 +11,16 @@ import { useDownloadsStore } from '@/stores/downloads'
 import { useFeedStore } from '@/stores/feed'
 import { useFilterStore } from '@/stores/filter'
 import type { ArtistRecord } from '@/types/artist'
+import AboutView from '@/views/AboutView.vue'
 import ArtistsView from '@/views/ArtistsView.vue'
 import DownloadsView from '@/views/DownloadsView.vue'
 import FeedView from '@/views/FeedView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 
 type NavTab = 'feed' | 'artists' | 'downloads' | 'settings'
+
+const isStandaloneAboutWindow =
+  typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'about'
 
 const appStore = useAppStore()
 const artistsStore = useArtistsStore()
@@ -42,6 +46,8 @@ let lastBackAt = 0
 let uninstallBackBridge: (() => void) | null = null
 
 onMounted(async () => {
+  if (isStandaloneAboutWindow) return
+
   uninstallBackBridge = installAndroidBackBridge(() => {
     if (activeTab.value === 'feed' && feedStore.selectionMode) {
       feedStore.clearSelection()
@@ -70,7 +76,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex min-h-full w-full max-w-full flex-col overflow-x-clip bg-[#F6F8FC] text-[#1B1E28] md:flex-row">
+  <!-- Dedicated standalone About window on desktop (`/?view=about`) -->
+  <div v-if="isStandaloneAboutWindow" class="min-h-screen w-full bg-[#F6F8FC] text-[#1B1E28]">
+    <Toaster />
+    <AboutView standalone-window />
+  </div>
+
+  <div v-else class="flex min-h-full w-full max-w-full flex-col overflow-x-clip bg-[#F6F8FC] text-[#1B1E28] md:flex-row">
     <!-- Global shadcn-vue Sonner Toaster -->
     <Toaster />
 
@@ -91,19 +103,23 @@ onBeforeUnmount(() => {
             v-for="item in navItems"
             :key="item.id"
             type="button"
-            class="group flex w-full cursor-pointer flex-col items-center gap-1 rounded-2xl py-1 text-[11px] font-medium transition-colors"
+            class="group flex w-full cursor-pointer flex-col items-center gap-1 rounded-2xl py-1 text-[11px] font-medium transition-all duration-200 ease-out active:scale-95"
             :class="activeTab === item.id ? 'text-[#112D63]' : 'text-[#555F73] hover:text-[#1B1E28]'"
             @click="activeTab = item.id"
           >
             <span
-              class="relative flex h-8 w-12 items-center justify-center rounded-full transition-colors"
+              class="relative flex h-8 w-12 items-center justify-center rounded-full transition-all duration-200 ease-out"
               :class="
                 activeTab === item.id
-                  ? 'bg-[#DAE6FF] text-[#112D63]'
-                  : 'group-hover:bg-[#EEF2FA]'
+                  ? 'scale-100 bg-[#DAE6FF] text-[#112D63]'
+                  : 'scale-95 group-hover:scale-100 group-hover:bg-[#EEF2FA]'
               "
             >
-              <component :is="item.icon" class="h-4 w-4" />
+              <component
+                :is="item.icon"
+                class="h-4 w-4 transition-transform duration-200"
+                :class="activeTab === item.id ? 'scale-105' : ''"
+              />
               <span
                 v-if="item.id === 'downloads' && downloadsStore.activeCount > 0"
                 class="absolute -right-0.5 -top-1 rounded-full bg-[#3B67C7] px-1.5 text-[9px] font-semibold text-white"
@@ -141,7 +157,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <!-- Main Workspace -->
-    <main class="min-w-0 flex-1 overflow-x-clip px-3 pb-24 pt-3 md:px-4 md:pb-8 md:pt-4">
+    <main class="min-w-0 flex-1 overflow-x-clip px-3 pb-16 pt-3 md:px-4 md:pb-8 md:pt-4">
       <KeepAlive>
         <FeedView
           v-if="activeTab === 'feed'"
@@ -154,26 +170,34 @@ onBeforeUnmount(() => {
       </KeepAlive>
     </main>
 
-    <!-- Mobile Bottom Navigation (One-Handed Friendly) -->
+    <!-- Mobile Bottom Navigation (Slim, One-Handed Friendly) -->
     <nav
-      class="safe-bottom fixed inset-x-0 bottom-0 z-20 flex items-center justify-around border-t border-[#DCE4F2] bg-white/95 px-2 pt-2 backdrop-blur-md md:hidden"
+      class="fixed inset-x-0 bottom-0 z-20 flex items-center justify-around border-t border-[#DCE4F2] bg-white/95 px-2 pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] backdrop-blur-md md:hidden"
     >
       <button
         v-for="item in navItems"
         :key="item.id"
         type="button"
-        class="relative flex cursor-pointer flex-col items-center gap-1 rounded-2xl px-3 py-1.5 text-xs font-medium transition-colors"
+        class="relative flex cursor-pointer flex-col items-center gap-0.5 rounded-xl px-3 py-0.5 text-[10px] font-medium leading-tight transition-all duration-200 ease-out active:scale-95"
         :class="activeTab === item.id ? 'text-[#2850A7]' : 'text-[#555F73]'"
         @click="activeTab = item.id"
       >
         <span
-          class="relative flex h-7 w-14 items-center justify-center rounded-full transition-colors"
-          :class="activeTab === item.id ? 'bg-[#DAE6FF]' : 'bg-transparent'"
+          class="relative flex h-6 w-11 items-center justify-center rounded-full transition-all duration-200 ease-out"
+          :class="
+            activeTab === item.id
+              ? 'scale-100 bg-[#DAE6FF]'
+              : 'scale-90 bg-transparent'
+          "
         >
-          <component :is="item.icon" class="h-4 w-4" />
+          <component
+            :is="item.icon"
+            class="h-4 w-4 transition-transform duration-200"
+            :class="activeTab === item.id ? 'scale-105' : ''"
+          />
           <span
             v-if="item.id === 'downloads' && downloadsStore.activeCount > 0"
-            class="absolute -top-1 right-2 rounded-full bg-[#3B67C7] px-1.5 text-[9px] font-semibold text-white"
+            class="absolute -top-1 right-1 rounded-full bg-[#3B67C7] px-1.5 text-[9px] font-semibold text-white"
           >
             {{ downloadsStore.activeCount }}
           </span>

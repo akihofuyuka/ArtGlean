@@ -39,6 +39,17 @@ export async function listDownloadHistory(limit = 100): Promise<DownloadedMediaR
   return invoke<DownloadedMediaRecord[]>('list_download_history', { limit })
 }
 
+export async function removeDownloadedMediaRecord(
+  platform: Platform,
+  mediaId: string,
+): Promise<boolean> {
+  return invoke<boolean>('remove_downloaded_media_record', { platform, mediaId })
+}
+
+export async function reconcileDownloadedMedia(): Promise<number> {
+  return invoke<number>('reconcile_downloaded_media')
+}
+
 export async function getDataRootDir(): Promise<string> {
   return invoke<string>('get_data_root_dir')
 }

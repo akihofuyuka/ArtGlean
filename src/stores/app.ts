@@ -4,6 +4,7 @@ import { toast } from 'vue-sonner'
 import {
   captureLoginWebview,
   formatProxiedImageUrl,
+  formatSavedMediaUrl,
   getAccountStatuses,
   getImageProxyOrigin,
 } from '@/api/auth'
@@ -28,6 +29,7 @@ export const useAppStore = defineStore('app', {
     initialized: false,
     inTauri: isTauriRuntime(),
     imageProxyOrigin: '',
+    avatarRefreshTick: 0,
     dataRootDir: '',
     downloadRootDir: '',
     downloadLocation: null as DownloadLocationInfo | null,
@@ -133,17 +135,31 @@ export const useAppStore = defineStore('app', {
       this.accounts[status.platform] = status
     },
 
+    notifyAvatarsRefresh() {
+      this.avatarRefreshTick += 1
+    },
+
     proxiedImage(rawUrl: string | undefined): string | undefined {
       return formatProxiedImageUrl(rawUrl, this.imageProxyOrigin)
     },
 
-    proxiedAvatar(rawUrl: string | undefined): string | undefined {
+    savedMediaUrl(platform: Platform, mediaId: string, thumb = false): string | undefined {
+      return formatSavedMediaUrl(platform, mediaId, this.imageProxyOrigin, thumb)
+    },
+
+    proxiedAvatar(rawUrl: string | undefined, retryNonce = 0): string | undefined {
       if (!rawUrl) return undefined
       let target = rawUrl.trim()
-      if (target.includes('hdslb.com') && !target.includes('@')) {
+      if ((target.includes('hdslb.com') || target.includes('biliimg.com')) && !target.includes('@')) {
         target = `${target}@128w_128h.webp`
       }
-      return formatProxiedImageUrl(target, this.imageProxyOrigin)
+      const url = formatProxiedImageUrl(target, this.imageProxyOrigin)
+      if (!url) return url
+      const sep1 = url.includes('?') ? '&' : '?'
+      const tagged = url.includes('/proxy?') ? `${url}${sep1}kind=avatar` : url
+      if (retryNonce <= 0) return tagged
+      const sep2 = tagged.includes('?') ? '&' : '?'
+      return `${tagged}${sep2}_r=${retryNonce}`
     },
   },
 })

@@ -15,6 +15,7 @@ import {
   ArrowUp,
   CheckSquare,
   ChevronDown,
+  ChevronUp,
   Download,
   EyeOff,
   Images,
@@ -24,9 +25,9 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PauseCircle,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
-  UserCircle2,
   Users,
   X,
 } from 'lucide-vue-next'
@@ -34,12 +35,12 @@ import { toast } from 'vue-sonner'
 import ArtistPickerPanel from '@/components/feed/ArtistPickerPanel.vue'
 import ArtworkCard from '@/components/feed/ArtworkCard.vue'
 import FilterRulesSheet from '@/components/feed/FilterRulesSheet.vue'
+import AvatarImage from '@/components/ui/AvatarImage.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Sheet from '@/components/ui/Sheet.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { usePhotoSwipeLightbox } from '@/composables/usePhotoSwipeLightbox'
-import { useAppStore } from '@/stores/app'
 import { useArtistsStore } from '@/stores/artists'
 import { useDownloadsStore } from '@/stores/downloads'
 import { useFeedStore } from '@/stores/feed'
@@ -53,13 +54,15 @@ const emit = defineEmits<{
   (e: 'go-settings'): void
 }>()
 
-const appStore = useAppStore()
 const artistsStore = useArtistsStore()
 const feedStore = useFeedStore()
 const downloadsStore = useDownloadsStore()
 const filterStore = useFilterStore()
 const { openLightbox } = usePhotoSwipeLightbox()
 
+const headerRef = ref<HTMLElement | null>(null)
+const headerHeight = ref(52)
+const mainTopPadding = ref(typeof window !== 'undefined' && window.innerWidth >= 768 ? 16 : 12)
 const gridWrapRef = ref<HTMLElement | null>(null)
 const gridRef = ref<InstanceType<typeof MasonryInfiniteGrid> | null>(null)
 const sentinelRef = ref<HTMLElement | null>(null)
@@ -68,6 +71,7 @@ const sidebarCollapsed = ref(false)
 const mobilePickerOpen = ref(false)
 const headerHidden = ref(false)
 const showBackToTop = ref(false)
+const errorDetailExpanded = ref(false)
 const GRID_GAP = 10
 
 function computeColumns(containerWidth: number): number {
@@ -91,6 +95,7 @@ let lastScrollY = 0
 
 let sentinelObserver: IntersectionObserver | null = null
 let gridResizeObserver: ResizeObserver | null = null
+let headerResizeObserver: ResizeObserver | null = null
 
 const currentArtistName = computed(() => {
   const a = feedStore.activeArtist
@@ -310,12 +315,35 @@ function setupGridResizeObserver() {
   }
 }
 
+function setupHeaderResizeObserver() {
+  headerResizeObserver?.disconnect()
+  const measure = () => {
+    const h = headerRef.value?.offsetHeight
+    if (h && h > 0) headerHeight.value = h
+    if (typeof window !== 'undefined') {
+      mainTopPadding.value = window.innerWidth >= 768 ? 16 : 12
+    }
+  }
+  measure()
+  if (headerRef.value && typeof ResizeObserver !== 'undefined') {
+    headerResizeObserver = new ResizeObserver(measure)
+    headerResizeObserver.observe(headerRef.value)
+  }
+}
+
 watch(sentinelRef, () => setupIntersectionObserver())
 watch(gridWrapRef, () => setupGridResizeObserver())
+watch(headerRef, () => setupHeaderResizeObserver())
 watch(
   () => feedStore.mobileColumns,
   () => {
     updateGridColumns()
+  },
+)
+watch(
+  () => [feedStore.error, feedStore.feedSessionKey],
+  () => {
+    errorDetailExpanded.value = false
   },
 )
 
@@ -328,6 +356,7 @@ onMounted(async () => {
     await feedStore.openArtistFeed(artistsStore.artists[0])
   }
   setupGridResizeObserver()
+  setupHeaderResizeObserver()
   setupIntersectionObserver()
 })
 
@@ -338,6 +367,7 @@ onDeactivated(() => {
 onActivated(async () => {
   await nextTick()
   updateGridColumns()
+  setupHeaderResizeObserver()
   if (savedScrollY.value > 0) {
     window.scrollTo({ top: savedScrollY.value, behavior: 'auto' })
   }
@@ -347,6 +377,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', handleWindowScroll)
   sentinelObserver?.disconnect()
   gridResizeObserver?.disconnect()
+  headerResizeObserver?.disconnect()
 })
 </script>
 
@@ -380,9 +411,10 @@ onBeforeUnmount(() => {
 
     <!-- Right / Main Feed Area -->
     <div class="min-w-0 flex-1 space-y-2.5">
-      <!-- Single-Row Scroll-Aware Header (auto-hides on mobile scroll-down for full-screen browsing) -->
+      <!-- Single-Row Scroll-Aware Header: fixed flush to y=0 on mobile/tablet so cards never peek above it -->
       <header
-        class="sticky top-0 z-10 -mx-3 border-b border-[#DCE4F2]/80 bg-[#F6F8FC]/92 px-3 py-2 backdrop-blur-md transition-all duration-200 md:-mx-4 md:px-4 lg:mx-0 lg:rounded-2xl lg:border lg:bg-white/95 lg:px-3"
+        ref="headerRef"
+        class="fixed inset-x-0 top-0 z-20 border-b border-[#DCE4F2]/80 bg-[#F6F8FC]/95 px-3 py-2 backdrop-blur-md transition-[transform,opacity] duration-200 md:left-[72px] md:px-4 lg:sticky lg:inset-x-auto lg:left-auto lg:top-0 lg:z-10 lg:rounded-2xl lg:border lg:bg-white/95 lg:px-3 lg:transition-none"
         :class="headerHidden ? '-translate-y-full opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'"
       >
         <div class="flex items-center justify-between gap-2">
@@ -410,13 +442,11 @@ onBeforeUnmount(() => {
               <span
                 class="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#EEF2FA] text-[#3B67C7]"
               >
-                <img
-                  v-if="feedStore.activeArtist?.avatarUrl"
-                  :src="appStore.proxiedAvatar(feedStore.activeArtist.avatarUrl)"
+                <AvatarImage
+                  :src="feedStore.activeArtist?.avatarUrl"
                   :alt="currentArtistName"
-                  class="h-full w-full object-cover"
+                  icon-class="h-3.5 w-3.5"
                 />
-                <UserCircle2 v-else class="h-3.5 w-3.5" />
               </span>
               <span class="truncate">{{ currentArtistName || '选择画师' }}</span>
               <ChevronDown class="h-3.5 w-3.5 shrink-0 text-[#555F73]" />
@@ -507,7 +537,6 @@ onBeforeUnmount(() => {
               size="icon"
               class="h-8 w-8"
               aria-label="刷新"
-              :disabled="feedStore.loading"
               @click="handleRefreshFeed"
             >
               <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': feedStore.loading }" />
@@ -515,6 +544,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </header>
+
+      <!-- Spacer matching the real measured fixed mobile/tablet header height (pt-3=12px, md:pt-4=16px) -->
+      <div
+        class="!mt-0 lg:hidden"
+        :style="{ height: `${Math.max(0, headerHeight - mainTopPadding)}px` }"
+        aria-hidden="true"
+      />
 
       <!-- No Artist Selected Empty State -->
       <section
@@ -535,33 +571,53 @@ onBeforeUnmount(() => {
 
       <!-- Active Artist Feed Workspace -->
       <template v-else>
-        <!-- Friendly Typed Error Banner -->
+        <!-- Compact Collapsible Error Banner -->
         <div
           v-if="feedStore.error"
-          class="flex flex-wrap items-start justify-between gap-3 rounded-3xl border border-[#F2C9C7] bg-[#FCECEB] p-4 text-xs text-[#7D2622]"
+          class="space-y-2 rounded-2xl border border-[#F2C9C7] bg-[#FCECEB] px-3.5 py-2.5 text-xs text-[#7D2622]"
         >
-          <div class="flex items-start gap-2.5">
-            <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              <p class="font-semibold">{{ feedStore.error.message }}</p>
-              <p v-if="feedStore.error.detail" class="mt-0.5 break-all text-[11px] opacity-85">
-                {{ feedStore.error.detail }}
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex min-w-0 flex-1 items-center gap-2">
+              <AlertCircle class="h-4 w-4 shrink-0" />
+              <p class="min-w-0 flex-1 font-medium leading-snug">
+                {{ feedStore.error.message }}
               </p>
             </div>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                v-if="feedStore.error.detail"
+                type="button"
+                class="inline-flex h-7 cursor-pointer items-center gap-0.5 rounded-full px-2 text-[11px] font-medium text-[#7D2622]/85 transition hover:bg-[#7D2622]/10"
+                @click="errorDetailExpanded = !errorDetailExpanded"
+              >
+                <span>{{ errorDetailExpanded ? '收起' : '详情' }}</span>
+                <ChevronUp v-if="errorDetailExpanded" class="h-3.5 w-3.5" />
+                <ChevronDown v-else class="h-3.5 w-3.5" />
+              </button>
+              <Button variant="outline" size="sm" class="h-7 px-2.5 text-xs" @click="emit('go-settings')">
+                去设置
+              </Button>
+              <Button size="sm" class="h-7 px-2.5 text-xs" @click="feedStore.loadNextPage(true)">
+                重试
+              </Button>
+            </div>
           </div>
-          <div class="flex items-center gap-2">
-            <Button variant="outline" size="sm" @click="emit('go-settings')">去设置</Button>
-            <Button size="sm" @click="feedStore.loadNextPage()">重试</Button>
-          </div>
+
+          <p
+            v-if="feedStore.error.detail && errorDetailExpanded"
+            class="max-h-24 overflow-y-auto break-all rounded-xl bg-white/65 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-[#7D2622]/90"
+          >
+            {{ feedStore.error.detail }}
+          </p>
         </div>
 
         <!-- Incremental Masonry Grid -->
-        <div ref="gridWrapRef" class="w-full">
+        <div ref="gridWrapRef" class="relative w-full">
           <MasonryInfiniteGrid
             v-if="feedStore.displayItems.length > 0"
             ref="gridRef"
             :key="gridLayoutKey"
-            class="w-full"
+            class="relative w-full"
             :gap="GRID_GAP"
             align="stretch"
             :column="columnCount"
@@ -661,7 +717,7 @@ onBeforeUnmount(() => {
         v-if="showBackToTop && !feedStore.selectionMode"
         type="button"
         aria-label="回到顶部"
-        class="fixed bottom-20 right-4 z-20 flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-[#DCE4F2] bg-white/95 text-[#112D63] shadow-md backdrop-blur-md transition hover:bg-[#DAE6FF] md:bottom-6 md:right-6"
+        class="fixed bottom-16 right-4 z-20 flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-[#DCE4F2] bg-white/95 text-[#112D63] shadow-md backdrop-blur-md transition-all duration-150 hover:bg-[#DAE6FF] active:scale-95 md:bottom-6 md:right-6"
         @click="scrollToTop"
       >
         <ArrowUp class="h-4 w-4" />
@@ -720,10 +776,27 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
 
-    <!-- Mobile / Collapsed Artist Switcher Bottom Sheet -->
-    <Sheet v-model:open="mobilePickerOpen" title="切换画师" side="bottom" content-class="h-[72vh]">
+    <!-- Mobile / Collapsed Artist Switcher Left Drawer -->
+    <Sheet v-model:open="mobilePickerOpen" title="切换画师" side="left">
+      <template #header-actions>
+        <Button
+          variant="ghost"
+          size="sm"
+          class="h-7 px-2 text-xs text-[#3B67C7]"
+          @click="
+            () => {
+              mobilePickerOpen = false
+              emit('go-artists')
+            }
+          "
+        >
+          <Plus class="h-3.5 w-3.5" />
+          <span>管理</span>
+        </Button>
+      </template>
       <ArtistPickerPanel
         :active-artist-id="feedStore.activeArtist?.id"
+        hide-manage-button
         @select="selectArtist"
         @manage="
           () => {

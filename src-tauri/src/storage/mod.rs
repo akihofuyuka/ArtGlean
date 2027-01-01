@@ -7,5 +7,5 @@ pub use artists::{
     ArtistExportItem, ArtistExportPayload, ArtistRecord, ImportArtistsResult, NewArtistInput,
 };
 pub use db::{Database, StoredAccountRecord};
-pub use downloads::DownloadedMediaRecord;
+pub use downloads::{DownloadedMediaRecord, REMOTE_SYNCED_SAVED_PATH};
 pub use filter::{ArtistFilterOverride, FilterRulesConfig, IgnoreMediaInput, IgnoredMediaRecord};

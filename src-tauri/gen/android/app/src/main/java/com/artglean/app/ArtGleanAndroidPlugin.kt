@@ -4,8 +4,11 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaScannerConnection
@@ -36,8 +39,11 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 
 @InvokeArg
 class OpenLoginArgs {
@@ -62,6 +68,19 @@ class SaveMediaStoreArgs {
     var filename: String = "artwork.jpg"
     var mimeType: String = "image/jpeg"
     var base64Data: String = ""
+}
+
+@InvokeArg
+class CheckSavedFilesArgs {
+    var rootDir: String = ""
+    var paths: List<String> = emptyList()
+}
+
+@InvokeArg
+class ReadSavedFileArgs {
+    var rootDir: String = ""
+    var path: String = ""
+    var maxEdge: Int = 0
 }
 
 /**
@@ -463,7 +482,27 @@ class ArtGleanAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
                 }
                 resolver.update(uri, done, null, null)
-                savedPath = "$relativePath/${args.filename}"
+
+                // Query actual MediaStore display name/path in case Android auto-renamed duplicates (`foo (1).jpg`)
+                var actualName = args.filename
+                var actualRel = relativePath
+                try {
+                    resolver.query(
+                        uri,
+                        arrayOf(MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.RELATIVE_PATH),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { actualName = it }
+                            cursor.getString(1)?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { actualRel = it }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Keep expected path if metadata query fails
+                }
+                savedPath = "$actualRel/$actualName"
             } else {
                 val (baseDirType, subPath) = when {
                     cleanRoot.equals("DCIM", ignoreCase = true) ->
@@ -498,6 +537,364 @@ class ArtGleanAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(res)
         } catch (e: Exception) {
             invoke.reject("保存原图失败: ${e.message}")
+        }
+    }
+
+    @Command
+    fun checkSavedFilesExist(invoke: Invoke) {
+        val args = invoke.parseArgs(CheckSavedFilesArgs::class.java)
+        val rootTrimmed = args.rootDir.trim()
+        val safTreeUri = if (rootTrimmed.startsWith("content://")) Uri.parse(rootTrimmed) else null
+        val safDisplayRoot = safTreeUri?.let { formatTreeUriDisplay(it) }
+        val safRootDoc = safTreeUri?.let {
+            try {
+                DocumentFile.fromTreeUri(activity, it)?.takeIf { doc -> doc.exists() }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val safDirCache = mutableMapOf<String, DocumentFile?>()
+
+        val results = org.json.JSONArray()
+        for (raw in args.paths) {
+            val path = raw.trim()
+            val exists = checkSingleSavedPathExists(path, safDisplayRoot, safRootDoc, safDirCache)
+            results.put(exists)
+        }
+
+        val res = JSObject()
+        res.put("exists", results)
+        invoke.resolve(res)
+    }
+
+    private fun checkSingleSavedPathExists(
+        path: String,
+        safDisplayRoot: String?,
+        safRootDoc: DocumentFile?,
+        safDirCache: MutableMap<String, DocumentFile?>,
+    ): Boolean {
+        if (path.isEmpty()) return false
+
+        // Absolute POSIX path (e.g. Android < 10 /storage/emulated/0/...)
+        if (path.startsWith("/")) {
+            return File(path).exists()
+        }
+
+        // Default MediaStore relative path (`Pictures/...` or `DCIM/...`)
+        if (path.startsWith("Pictures/") || path.startsWith("DCIM/")) {
+            val lastSlash = path.lastIndexOf('/')
+            if (lastSlash <= 0 || lastSlash >= path.length - 1) return false
+            val relDir = path.substring(0, lastSlash)
+            val fileName = path.substring(lastSlash + 1)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val projection = arrayOf(MediaStore.Images.Media._ID)
+                val selection =
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND (${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?)"
+                val selectionArgs = arrayOf(fileName, relDir, "$relDir/")
+                try {
+                    activity.contentResolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        projection,
+                        selection,
+                        selectionArgs,
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) return true
+                    }
+                    return false
+                } catch (_: Exception) {
+                    return true
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val fullFile = File(Environment.getExternalStorageDirectory(), path)
+                return fullFile.exists()
+            }
+        }
+
+        // SAF custom directory display path (`<displayRoot> / <artistDir> / <filename>`)
+        if (safDisplayRoot != null && safRootDoc != null && path.startsWith("$safDisplayRoot / ")) {
+            val remainder = path.removePrefix("$safDisplayRoot / ")
+            val parts = remainder.split(" / ").map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size >= 2) {
+                val dirKey = parts.dropLast(1).joinToString("/")
+                val fileName = parts.last()
+                val parentDoc = safDirCache.getOrPut(dirKey) {
+                    var cur: DocumentFile? = safRootDoc
+                    for (seg in parts.dropLast(1)) {
+                        cur = cur?.findFile(seg)?.takeIf { it.isDirectory }
+                    }
+                    cur
+                }
+                if (parentDoc == null) return false
+                return parentDoc.findFile(fileName)?.exists() == true
+            }
+        }
+
+        // Conservatively keep unrecognized paths to avoid false deletion
+        return true
+    }
+
+    companion object {
+        private const val MAX_SAVED_FULL_READ_BYTES = 24 * 1024 * 1024
+        private const val OVERSIZE_FALLBACK_MAX_EDGE = 2048
+    }
+
+    private fun isAllowedImageExtension(path: String): Boolean {
+        val lower = path.trim().lowercase()
+        return lower.endsWith(".jpg") ||
+            lower.endsWith(".jpeg") ||
+            lower.endsWith(".png") ||
+            lower.endsWith(".webp") ||
+            lower.endsWith(".gif") ||
+            lower.endsWith(".avif")
+    }
+
+    private fun readBytesCapped(stream: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(32 * 1024)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                return null
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    @Command
+    fun readSavedFile(invoke: Invoke) {
+        val args = invoke.parseArgs(ReadSavedFileArgs::class.java)
+        val path = args.path.trim()
+        val rootTrimmed = args.rootDir.trim()
+        val maxEdge = args.maxEdge
+
+        try {
+            if (!isAllowedImageExtension(path)) {
+                val notFound = JSObject()
+                notFound.put("found", false)
+                invoke.resolve(notFound)
+                return
+            }
+
+            val resolved = resolveSavedStreamOpener(path, rootTrimmed)
+            if (resolved == null) {
+                val notFound = JSObject()
+                notFound.put("found", false)
+                invoke.resolve(notFound)
+                return
+            }
+
+            val (openStream, defaultMime) = resolved
+            val payload: Pair<String, ByteArray>? = if (maxEdge > 0) {
+                decodeDownsampledThumbnail(openStream, maxEdge)
+            } else {
+                val raw = openStream()?.use { stream ->
+                    readBytesCapped(stream, MAX_SAVED_FULL_READ_BYTES)
+                }
+                if (raw != null) {
+                    defaultMime to raw
+                } else {
+                    // File exceeded safe in-memory JNI cap: fall back to high-res downsampled WebP
+                    decodeDownsampledThumbnail(openStream, OVERSIZE_FALLBACK_MAX_EDGE)
+                }
+            }
+
+            if (payload == null) {
+                val notFound = JSObject()
+                notFound.put("found", false)
+                invoke.resolve(notFound)
+                return
+            }
+
+            val res = JSObject()
+            res.put("found", true)
+            res.put("mimeType", payload.first)
+            res.put("base64Data", Base64.encodeToString(payload.second, Base64.NO_WRAP))
+            invoke.resolve(res)
+        } catch (_: Exception) {
+            val notFound = JSObject()
+            notFound.put("found", false)
+            invoke.resolve(notFound)
+        }
+    }
+
+    private fun inferMimeFromPath(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".avif") -> "image/avif"
+            else -> "image/jpeg"
+        }
+    }
+
+    private fun resolveSavedStreamOpener(
+        path: String,
+        rootTrimmed: String,
+    ): Pair<() -> InputStream?, String>? {
+        if (path.isEmpty() || !isAllowedImageExtension(path)) return null
+        if (path.replace('\\', '/').split('/').any { it == ".." }) return null
+        val mime = inferMimeFromPath(path)
+
+        // 1. Absolute POSIX path (strictly confined to external public storage; never app-private dirs)
+        if (path.startsWith("/")) {
+            val file = File(path)
+            if (!file.isFile) return null
+            @Suppress("DEPRECATION")
+            val extRoot = try {
+                Environment.getExternalStorageDirectory().canonicalPath
+            } catch (_: Exception) {
+                return null
+            }
+            val canonical = try {
+                file.canonicalPath
+            } catch (_: Exception) {
+                return null
+            }
+            if (canonical != extRoot && !canonical.startsWith("$extRoot/")) {
+                return null
+            }
+            return ({ FileInputStream(file) } as () -> InputStream?) to mime
+        }
+
+        // 2. Default MediaStore relative path (`Pictures/...` or `DCIM/...`)
+        if (path.startsWith("Pictures/") || path.startsWith("DCIM/")) {
+            val lastSlash = path.lastIndexOf('/')
+            if (lastSlash <= 0 || lastSlash >= path.length - 1) return null
+            val relDir = path.substring(0, lastSlash)
+            val fileName = path.substring(lastSlash + 1)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val projection = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.MIME_TYPE)
+                val selection =
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND (${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?)"
+                val selectionArgs = arrayOf(fileName, relDir, "$relDir/")
+                var matchedUri: Uri? = null
+                var matchedMime = mime
+                activity.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    "${MediaStore.Images.Media.DATE_ADDED} DESC",
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        val rowMime = cursor.getString(1)
+                        if (!rowMime.isNullOrBlank()) matchedMime = rowMime
+                        matchedUri = ContentUris.withAppendedId(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            id,
+                        )
+                    }
+                }
+                val uri = matchedUri
+                if (uri != null) {
+                    return ({ activity.contentResolver.openInputStream(uri) } as () -> InputStream?) to matchedMime
+                }
+                // Fallback to direct file check if MediaStore query returned no rows
+                @Suppress("DEPRECATION")
+                val fallbackFile = File(Environment.getExternalStorageDirectory(), path)
+                if (fallbackFile.isFile && fallbackFile.canRead()) {
+                    return ({ FileInputStream(fallbackFile) } as () -> InputStream?) to mime
+                }
+                return null
+            } else {
+                @Suppress("DEPRECATION")
+                val fullFile = File(Environment.getExternalStorageDirectory(), path)
+                if (!fullFile.isFile) return null
+                return ({ FileInputStream(fullFile) } as () -> InputStream?) to mime
+            }
+        }
+
+        // 3. SAF custom directory display path (`<displayRoot> / <artistDir> / <filename>`)
+        if (rootTrimmed.startsWith("content://")) {
+            val treeUri = Uri.parse(rootTrimmed)
+            val displayRoot = formatTreeUriDisplay(treeUri)
+            if (path.startsWith("$displayRoot / ")) {
+                val rootDoc = DocumentFile.fromTreeUri(activity, treeUri)?.takeIf { it.exists() }
+                    ?: return null
+                val remainder = path.removePrefix("$displayRoot / ")
+                val parts = remainder.split(" / ").map { it.trim() }.filter { it.isNotEmpty() }
+                if (parts.size >= 2) {
+                    var cur: DocumentFile? = rootDoc
+                    for (seg in parts.dropLast(1)) {
+                        cur = cur?.findFile(seg)?.takeIf { it.isDirectory }
+                    }
+                    val targetDoc = cur?.findFile(parts.last())?.takeIf { it.isFile } ?: return null
+                    val docUri = targetDoc.uri
+                    val docMime = targetDoc.type?.takeIf { it.isNotBlank() } ?: mime
+                    return ({ activity.contentResolver.openInputStream(docUri) } as () -> InputStream?) to docMime
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun decodeDownsampledThumbnail(
+        openStream: () -> InputStream?,
+        maxEdge: Int,
+    ): Pair<String, ByteArray>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val boundsStream = openStream() ?: return null
+        boundsStream.use { stream ->
+            // Note: decodeStream intentionally returns null when inJustDecodeBounds == true.
+            BitmapFactory.decodeStream(stream, null, bounds)
+        }
+
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return openStream()?.use { stream ->
+                readBytesCapped(stream, MAX_SAVED_FULL_READ_BYTES)?.let { "image/jpeg" to it }
+            }
+        }
+
+        var sample = 1
+        var halfW = bounds.outWidth / 2
+        var halfH = bounds.outHeight / 2
+        while (halfW / sample >= maxEdge || halfH / sample >= maxEdge) {
+            sample *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val decoded = openStream()?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        val maxDim = maxOf(decoded.width, decoded.height)
+        val finalBmp = if (maxDim > maxEdge && maxEdge > 0) {
+            val scale = maxEdge.toFloat() / maxDim.toFloat()
+            val targetW = maxOf(1, (decoded.width * scale).toInt())
+            val targetH = maxOf(1, (decoded.height * scale).toInt())
+            val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+            if (scaled !== decoded) decoded.recycle()
+            scaled
+        } else {
+            decoded
+        }
+
+        return try {
+            val out = ByteArrayOutputStream()
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                Bitmap.CompressFormat.WEBP
+            }
+            finalBmp.compress(format, 82, out)
+            "image/webp" to out.toByteArray()
+        } finally {
+            finalBmp.recycle()
         }
     }
 }

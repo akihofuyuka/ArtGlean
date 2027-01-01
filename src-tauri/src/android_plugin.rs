@@ -63,6 +63,35 @@ struct SaveMediaStoreResponse {
     saved_path: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckSavedFilesArgs<'a> {
+    root_dir: &'a str,
+    paths: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckSavedFilesResponse {
+    exists: Vec<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadSavedFileArgs<'a> {
+    root_dir: &'a str,
+    path: &'a str,
+    max_edge: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadSavedFileResponse {
+    found: bool,
+    mime_type: Option<String>,
+    base64_data: Option<String>,
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("artglean-android")
         .setup(|app, api| {
@@ -156,4 +185,64 @@ pub fn save_image_to_mediastore<R: Runtime>(
             detail: format!("保存原图失败: {e}"),
         })?;
     Ok(resp.saved_path)
+}
+
+pub fn check_saved_files_exist<R: Runtime>(
+    app: &AppHandle<R>,
+    root_dir: &str,
+    paths: &[String],
+) -> AppResult<Vec<bool>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bridge = app.state::<AndroidBridgeHandle<R>>();
+    let resp: CheckSavedFilesResponse = bridge
+        .0
+        .run_mobile_plugin(
+            "checkSavedFilesExist",
+            CheckSavedFilesArgs { root_dir, paths },
+        )
+        .map_err(|e| AppError::Internal {
+            detail: format!("校验 Android 本地已存文件失败: {e}"),
+        })?;
+    Ok(resp.exists)
+}
+
+pub fn read_saved_file<R: Runtime>(
+    app: &AppHandle<R>,
+    root_dir: &str,
+    path: &str,
+    max_edge: u32,
+) -> AppResult<Option<(String, Vec<u8>)>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let bridge = app.state::<AndroidBridgeHandle<R>>();
+    let resp: ReadSavedFileResponse = bridge
+        .0
+        .run_mobile_plugin(
+            "readSavedFile",
+            ReadSavedFileArgs {
+                root_dir,
+                path,
+                max_edge,
+            },
+        )
+        .map_err(|e| AppError::IoError {
+            detail: format!("读取 Android 本地已存图片失败: {e}"),
+        })?;
+
+    if !resp.found {
+        return Ok(None);
+    }
+    let Some(b64) = resp.base64_data else {
+        return Ok(None);
+    };
+    let bytes = STANDARD.decode(b64.as_bytes()).map_err(|e| AppError::IoError {
+        detail: format!("解码 Android 本地图片失败: {e}"),
+    })?;
+    let mime = resp
+        .mime_type
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    Ok(Some((mime, bytes)))
 }

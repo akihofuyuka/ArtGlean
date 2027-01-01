@@ -37,5 +37,6 @@ cookies*.json
 .vscode/*
 !.vscode/extensions.json
 .idea/
+.workbuddy/
 .DS_Store
 Thumbs.db

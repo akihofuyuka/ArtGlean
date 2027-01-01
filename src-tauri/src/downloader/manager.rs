@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
+#[cfg(not(target_os = "android"))]
+use crate::commands::downloads::is_android_style_path;
+#[cfg(target_os = "android")]
+use crate::commands::downloads::is_windows_style_path;
 #[cfg(any(desktop, test))]
 use crate::downloader::paths::build_windows_archive_path;
 use crate::downloader::paths::{build_artwork_filename, infer_image_extension};
@@ -16,6 +20,7 @@ use crate::error::AppResult;
 use crate::models::Platform;
 use crate::net::classify_reqwest_error;
 use crate::storage::{Database, DownloadedMediaRecord};
+use crate::sync::load_webdav_config;
 
 pub const DOWNLOAD_PROGRESS_EVENT: &str = "artglean://download-progress";
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
@@ -271,6 +276,45 @@ fn make_task_id(platform: Platform, media_id: &str) -> String {
     format!("{prefix}:{media_id}")
 }
 
+fn is_downloaded_record_still_present(
+    app: Option<&AppHandle>,
+    root_dir: &Path,
+    saved_path: &str,
+    keep_foreign: bool,
+) -> bool {
+    let p = saved_path.trim();
+    if p.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if p.starts_with("synced://") || is_windows_style_path(p) {
+            return keep_foreign;
+        }
+        if let Some(app_handle) = app {
+            let root = root_dir.to_string_lossy().to_string();
+            if let Ok(flags) = crate::android_plugin::check_saved_files_exist(
+                app_handle,
+                &root,
+                &[p.to_string()],
+            ) {
+                return flags.first().copied().unwrap_or(true);
+            }
+        }
+        return true;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, root_dir);
+        if p.starts_with("synced://") || is_android_style_path(p) {
+            return keep_foreign;
+        }
+        Path::new(p).exists()
+    }
+}
+
 /// Core testable download worker: deduplicates via SQLite, fetches original image with retry
 /// backoff and platform anti-hotlink headers, persists atomically, and records deduplication.
 pub async fn execute_single_download<F>(
@@ -309,11 +353,25 @@ where
     };
 
     // 1. Deduplication check unless caller explicitly forces re-download.
+    //    If a previously saved local file was deleted from disk/gallery, prune the stale record
+    //    and proceed with downloading instead of skipping.
     if !item.force_redownload {
-        if let Ok(true) = db.is_media_downloaded(item.platform, &item.media_id) {
-            snap.state = DownloadTaskState::Skipped;
-            snap.updated_at = Utc::now().timestamp();
-            return snap;
+        if let Ok(Some(rec)) = db.get_downloaded_media(item.platform, &item.media_id) {
+            let keep_foreign = load_webdav_config(db)
+                .map(|c| c.include_downloaded)
+                .unwrap_or(false);
+            let still_valid = is_downloaded_record_still_present(
+                app,
+                root_dir,
+                &rec.saved_path,
+                keep_foreign,
+            );
+            if still_valid {
+                snap.state = DownloadTaskState::Skipped;
+                snap.updated_at = Utc::now().timestamp();
+                return snap;
+            }
+            let _ = db.delete_downloaded_media(item.platform, &item.media_id);
         }
     }
 

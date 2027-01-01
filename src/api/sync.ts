@@ -4,6 +4,7 @@ export interface WebDavConfig {
   url: string
   username: string
   password: string
+  includeDownloaded: boolean
   includeCookies: boolean
 }
 

@@ -15,8 +15,46 @@ pub mod sync;
 
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(desktop)]
+use crate::error::AppError;
+use crate::error::AppResult;
 use crate::paths::AppDirectories;
 use crate::state::AppState;
+
+/// Opens (or focuses) a standalone native "About" window on desktop.
+/// Returns `false` on mobile so the frontend opens the full-screen About subpage instead.
+#[tauri::command]
+async fn open_about_window(app: tauri::AppHandle) -> AppResult<bool> {
+    #[cfg(desktop)]
+    {
+        if let Some(existing) = app.get_webview_window("about") {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(true);
+        }
+
+        let dirs = AppDirectories::resolve(&app);
+        let _ = std::fs::create_dir_all(&dirs.main_webview_dir);
+        WebviewWindowBuilder::new(&app, "about", WebviewUrl::App("index.html?view=about".into()))
+            .title("关于 ArtGlean")
+            .inner_size(430.0, 620.0)
+            .min_inner_size(360.0, 500.0)
+            .center()
+            .resizable(true)
+            .data_directory(dirs.main_webview_dir)
+            .build()
+            .map_err(|e| AppError::Internal {
+                detail: format!("打开关于窗口失败: {e}"),
+            })?;
+        Ok(true)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -103,6 +141,8 @@ pub fn run() {
             commands::downloads::clear_finished_downloads,
             commands::downloads::filter_downloaded_media_ids,
             commands::downloads::list_download_history,
+            commands::downloads::remove_downloaded_media_record,
+            commands::downloads::reconcile_downloaded_media,
             commands::downloads::get_data_root_dir,
             commands::downloads::get_download_location,
             commands::downloads::pick_download_folder_cmd,
@@ -121,6 +161,8 @@ pub fn run() {
             commands::sync::test_webdav_connection,
             commands::sync::webdav_push_sync,
             commands::sync::webdav_pull_sync,
+            // Standalone windows
+            open_about_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtGlean Tauri application");

@@ -1,28 +1,44 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Plus, Search, UserCircle2 } from 'lucide-vue-next'
+import { Plus, Search } from 'lucide-vue-next'
+import AvatarImage from '@/components/ui/AvatarImage.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
-import { useAppStore } from '@/stores/app'
 import { useArtistsStore } from '@/stores/artists'
 import type { ArtistRecord } from '@/types/artist'
 import type { Platform } from '@/types/media'
 
-const props = defineProps<{
-  activeArtistId?: number | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    activeArtistId?: number | null
+    hideManageButton?: boolean
+  }>(),
+  {
+    activeArtistId: null,
+    hideManageButton: false,
+  },
+)
 
 const emit = defineEmits<{
   (e: 'select', artist: ArtistRecord): void
   (e: 'manage'): void
 }>()
 
-const appStore = useAppStore()
 const artistsStore = useArtistsStore()
 
 const keyword = ref('')
 const platformFilter = ref<'all' | Platform>('all')
 const groupFilter = ref<string>('all')
+
+function artistSecondaryLine(artist: ArtistRecord): string {
+  if (artist.platform === 'bilibili') {
+    return artist.groupName?.trim() || `UID ${artist.platformId}`
+  }
+  if (artist.handle?.trim()) {
+    return `@${artist.handle.trim()}`
+  }
+  return artist.groupName?.trim() || `UID ${artist.platformId}`
+}
 
 const filteredArtists = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -52,7 +68,10 @@ const filteredArtists = computed(() => {
 
     <!-- Platform Filter Pills -->
     <div class="flex shrink-0 items-center justify-between gap-1.5">
-      <div class="inline-flex items-center gap-0.5 rounded-full bg-[#EEF2FA] p-0.5">
+      <div
+        class="items-center gap-0.5 rounded-full bg-[#EEF2FA] p-0.5"
+        :class="props.hideManageButton ? 'grid w-full grid-cols-3' : 'inline-flex'"
+      >
         <button
           v-for="tab in [
             { id: 'all', label: '全部' },
@@ -61,7 +80,7 @@ const filteredArtists = computed(() => {
           ] as const"
           :key="tab.id"
           type="button"
-          class="cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition"
+          class="cursor-pointer rounded-full px-2.5 py-1 text-center text-[11px] font-medium transition-all duration-200 ease-out active:scale-95"
           :class="
             platformFilter === tab.id
               ? 'bg-white text-[#112D63] shadow-2xs'
@@ -73,20 +92,27 @@ const filteredArtists = computed(() => {
         </button>
       </div>
 
-      <Button variant="ghost" size="sm" class="h-7 px-2 text-[11px]" @click="emit('manage')">
+      <Button
+        v-if="!props.hideManageButton"
+        variant="ghost"
+        size="sm"
+        class="h-7 shrink-0 px-2 text-[11px]"
+        @click="emit('manage')"
+      >
         <Plus class="h-3 w-3" />
         <span>管理</span>
       </Button>
     </div>
 
-    <!-- Group Filter Chips -->
+    <!-- Group Filter Chips (single horizontal scrollable row when user has groups) -->
     <div
       v-if="artistsStore.groups.length > 0"
-      class="flex shrink-0 flex-wrap gap-1 max-h-16 overflow-y-auto"
+      data-horizontal-scroll
+      class="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5"
     >
       <button
         type="button"
-        class="cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-medium transition"
+        class="shrink-0 cursor-pointer whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-all duration-200 ease-out active:scale-95"
         :class="
           groupFilter === 'all'
             ? 'bg-[#DAE6FF] text-[#112D63]'
@@ -100,7 +126,7 @@ const filteredArtists = computed(() => {
         v-for="grp in artistsStore.groups"
         :key="grp"
         type="button"
-        class="cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-medium transition"
+        class="shrink-0 cursor-pointer whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-all duration-200 ease-out active:scale-95"
         :class="
           groupFilter === grp
             ? 'bg-[#DAE6FF] text-[#112D63]'
@@ -125,7 +151,7 @@ const filteredArtists = computed(() => {
         <li v-for="artist in filteredArtists" :key="artist.id">
           <button
             type="button"
-            class="flex w-full cursor-pointer items-center gap-2.5 rounded-2xl px-2.5 py-2 text-left transition"
+            class="flex min-h-[56px] w-full cursor-pointer items-center gap-2.5 rounded-2xl px-2.5 py-2 text-left transition-all duration-150 ease-out active:scale-[0.98]"
             :class="
               props.activeArtistId === artist.id
                 ? 'bg-[#DAE6FF] text-[#112D63]'
@@ -134,21 +160,19 @@ const filteredArtists = computed(() => {
             @click="emit('select', artist)"
           >
             <div
-              class="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[#EEF2FA] text-[#3B67C7]"
+              class="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[#EEF2FA] text-[#3B67C7]"
             >
-              <img
-                v-if="artist.avatarUrl"
-                :src="appStore.proxiedAvatar(artist.avatarUrl)"
+              <AvatarImage
+                :src="artist.avatarUrl"
                 :alt="artist.alias || artist.displayName"
-                class="h-full w-full object-cover"
+                icon-class="h-4 w-4"
                 loading="lazy"
               />
-              <UserCircle2 v-else class="h-4 w-4" />
             </div>
 
             <div class="min-w-0 flex-1">
               <div class="flex items-center justify-between gap-1.5">
-                <span class="truncate text-xs font-medium">
+                <span class="truncate text-xs font-semibold leading-snug">
                   {{ artist.alias || artist.displayName }}
                 </span>
                 <span
@@ -162,11 +186,8 @@ const filteredArtists = computed(() => {
                   {{ artist.platform === 'bilibili' ? 'B' : 'X' }}
                 </span>
               </div>
-              <p
-                v-if="artist.groupName || artist.handle"
-                class="truncate text-[10px] opacity-70"
-              >
-                {{ artist.groupName || (artist.handle ? `@${artist.handle}` : '') }}
+              <p class="mt-0.5 truncate text-[11px] leading-tight opacity-70">
+                {{ artistSecondaryLine(artist) }}
               </p>
             </div>
           </button>

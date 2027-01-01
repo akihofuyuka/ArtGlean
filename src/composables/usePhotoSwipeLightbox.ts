@@ -363,10 +363,14 @@ export function usePhotoSwipeLightbox() {
     if (records.length === 0) return
 
     const slides: SlideData[] = records.map((rec) => ({
-      src: buildLightboxImageUrl(rec.platform, rec.originalUrl, undefined, (u) =>
-        appStore.proxiedImage(u),
-      ),
-      msrc: buildSavedThumbUrl(rec, (u) => appStore.proxiedImage(u)),
+      src:
+        appStore.savedMediaUrl(rec.platform, rec.mediaId, false) ??
+        buildLightboxImageUrl(rec.platform, rec.originalUrl, undefined, (u) =>
+          appStore.proxiedImage(u),
+        ),
+      msrc:
+        appStore.savedMediaUrl(rec.platform, rec.mediaId, true) ??
+        buildSavedThumbUrl(rec, (u) => appStore.proxiedImage(u)),
       width: 1200,
       height: 1600,
       alt: rec.mediaId,

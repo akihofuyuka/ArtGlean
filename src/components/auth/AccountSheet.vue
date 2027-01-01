@@ -11,7 +11,6 @@ import {
   RefreshCw,
   ShieldAlert,
   Smartphone,
-  UserCircle2,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import {
@@ -24,6 +23,7 @@ import {
   saveManualCookie,
   verifyAccount,
 } from '@/api/auth'
+import AvatarImage from '@/components/ui/AvatarImage.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Sheet from '@/components/ui/Sheet.vue'
@@ -43,7 +43,6 @@ const store = useAppStore()
 
 const status = computed(() => store.accounts[props.platform])
 const title = computed(() => (props.platform === 'bilibili' ? 'B 站账号' : 'X 账号'))
-const avatarSrc = computed(() => store.proxiedAvatar(status.value.avatarUrl))
 const cookiePlaceholder = computed(() =>
   props.platform === 'bilibili'
     ? '粘贴包含 SESSDATA 的 Cookie'
@@ -270,13 +269,11 @@ async function handleLogout() {
           <div
             class="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-white text-[#3B67C7] shadow-2xs"
           >
-            <img
-              v-if="avatarSrc"
-              :src="avatarSrc"
+            <AvatarImage
+              :src="status.avatarUrl"
               :alt="status.displayName ?? title"
-              class="h-full w-full object-cover"
+              icon-class="h-5 w-5"
             />
-            <UserCircle2 v-else class="h-5 w-5" />
           </div>
           <div class="min-w-0">
             <div class="flex items-center gap-2">

@@ -51,7 +51,7 @@ export async function openBilibiliAppAuth(url: string): Promise<boolean> {
 }
 
 /**
- * Formats an allowlisted Bilibili (`*.hdslb.com`) or X (`pbs.twimg.com` / `abs.twimg.com`)
+ * Formats an allowlisted Bilibili (`*.hdslb.com` / `*.biliimg.com`) or X (`pbs.twimg.com` / `abs.twimg.com`)
  * URL through the local `artglean-img` anti-hotlink & proxy channel.
  */
 export function formatProxiedImageUrl(rawUrl: string | undefined, origin: string): string | undefined {
@@ -62,6 +62,8 @@ export function formatProxiedImageUrl(rawUrl: string | undefined, origin: string
     const allowed =
       host === 'hdslb.com' ||
       host.endsWith('.hdslb.com') ||
+      host === 'biliimg.com' ||
+      host.endsWith('.biliimg.com') ||
       host === 'pbs.twimg.com' ||
       host === 'abs.twimg.com'
     if (!allowed) return rawUrl
@@ -69,4 +71,19 @@ export function formatProxiedImageUrl(rawUrl: string | undefined, origin: string
   } catch {
     return rawUrl
   }
+}
+
+/**
+ * Formats a local-first saved-media URL through `artglean-img/saved`.
+ * Reads directly from local disk / Android MediaStore / SAF without hitting the network.
+ */
+export function formatSavedMediaUrl(
+  platform: Platform,
+  mediaId: string,
+  origin: string,
+  thumb = false,
+): string | undefined {
+  if (!origin || !mediaId) return undefined
+  const q = `platform=${encodeURIComponent(platform)}&media_id=${encodeURIComponent(mediaId)}${thumb ? '&thumb=1' : ''}`
+  return `${origin}/saved?${q}`
 }

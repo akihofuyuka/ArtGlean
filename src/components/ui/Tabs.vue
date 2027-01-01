@@ -35,7 +35,7 @@ withDefaults(
         v-for="tab in tabs"
         :key="tab.value"
         :value="tab.value"
-        class="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all data-[state=active]:bg-white data-[state=active]:text-[#112D63] data-[state=active]:shadow-xs"
+        class="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 ease-out active:scale-[0.97] data-[state=active]:bg-white data-[state=active]:text-[#112D63] data-[state=active]:shadow-xs"
       >
         <span>{{ tab.label }}</span>
         <span
@@ -46,7 +46,12 @@ withDefaults(
         </span>
       </TabsTrigger>
     </TabsList>
-    <TabsContent v-for="tab in tabs" :key="tab.value" :value="tab.value" class="mt-3 outline-none">
+    <TabsContent
+      v-for="tab in tabs"
+      :key="tab.value"
+      :value="tab.value"
+      class="tab-panel-anim mt-3 outline-none"
+    >
       <slot :name="tab.value" />
     </TabsContent>
   </TabsRoot>

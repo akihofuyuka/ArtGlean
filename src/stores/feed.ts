@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { fetchBilibiliFeed, fetchXFeed, isTauriRuntime } from '@/api/feed'
+import { useAppStore } from '@/stores/app'
 import { useArtistsStore } from '@/stores/artists'
 import { useDownloadsStore } from '@/stores/downloads'
 import { useFilterStore } from '@/stores/filter'
@@ -26,6 +27,7 @@ export const useFeedStore = defineStore('feed', {
   state: () => ({
     currentArtist: null as ArtistRecord | null,
     feedSessionKey: 0,
+    activeRequestId: 0,
     batchCounter: 0,
     items: [] as FeedArtworkEntry[],
     nextCursor: undefined as string | undefined,
@@ -111,20 +113,22 @@ export const useFeedStore = defineStore('feed', {
     async openArtistFeed(artist: ArtistRecord) {
       this.currentArtist = artist
       this.feedSessionKey += 1
+      this.activeRequestId += 1
       this.batchCounter = 0
       this.items = []
       this.nextCursor = undefined
       this.hasMore = true
+      this.loading = false
       this.pausedByCircuitBreaker = false
       this.skippedEmptyPages = 0
       this.error = null
       this.clearSelection()
-      await this.loadNextPage()
+      await this.loadNextPage(true)
     },
 
-    async loadNextPage(): Promise<FeedArtworkEntry[]> {
+    async loadNextPage(force = false): Promise<FeedArtworkEntry[]> {
       const artist = this.activeArtist
-      if (!artist || this.loading) return []
+      if (!artist || (!force && this.loading)) return []
       if (!isTauriRuntime()) {
         this.error = {
           code: 'INTERNAL',
@@ -133,6 +137,8 @@ export const useFeedStore = defineStore('feed', {
         return []
       }
 
+      const sessionKey = this.feedSessionKey
+      const requestId = ++this.activeRequestId
       this.loading = true
       this.error = null
       this.pausedByCircuitBreaker = false
@@ -151,6 +157,11 @@ export const useFeedStore = defineStore('feed', {
                 thumbSize: 'small',
               })
 
+        // Ignore stale responses if the user switched artists or triggered a newer refresh
+        if (this.feedSessionKey !== sessionKey || this.activeRequestId !== requestId) {
+          return []
+        }
+
         const existing = new Set(this.items.map((i) => i.mediaId))
         const nextBatchKey = ++this.batchCounter
         const fresh: FeedArtworkEntry[] = batch.items
@@ -167,18 +178,32 @@ export const useFeedStore = defineStore('feed', {
             downloads.syncDownloadedFlags(artist.platform, freshIds),
             filterStore.syncIgnoredFlags(artist.platform, freshIds),
           ])
+
+          if (this.feedSessionKey !== sessionKey || this.activeRequestId !== requestId) {
+            return []
+          }
         }
 
         this.nextCursor = batch.nextCursor
         this.hasMore = batch.hasMore
         this.pausedByCircuitBreaker = batch.pausedByCircuitBreaker
         this.skippedEmptyPages += batch.skippedEmptyPages
+
+        // Retry any previously failed avatars once the first page succeeds
+        if (nextBatchKey === 1) {
+          useAppStore().notifyAvatarsRefresh()
+        }
+
         return fresh
       } catch (err) {
-        this.error = normalizeAppError(err)
+        if (this.feedSessionKey === sessionKey && this.activeRequestId === requestId) {
+          this.error = normalizeAppError(err)
+        }
         return []
       } finally {
-        this.loading = false
+        if (this.activeRequestId === requestId) {
+          this.loading = false
+        }
       }
     },
 

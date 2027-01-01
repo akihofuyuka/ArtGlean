@@ -33,6 +33,9 @@ pub struct WebDavConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// Disabled by default: saving an artwork on one device does not mean the file exists on another.
+    #[serde(default)]
+    pub include_downloaded: bool,
     /// Strictly disabled by default so account cookies never leave the device unless opted in.
     #[serde(default)]
     pub include_cookies: bool,
@@ -44,6 +47,7 @@ impl WebDavConfig {
             url: self.url.trim().trim_end_matches('/').to_string(),
             username: self.username.trim().to_string(),
             password: self.password.clone(),
+            include_downloaded: self.include_downloaded,
             include_cookies: self.include_cookies,
         }
     }
@@ -99,10 +103,13 @@ pub struct WebDavSyncReport {
 struct SyncSnapshot {
     schema_version: u32,
     exported_at: i64,
+    #[serde(default)]
+    includes_downloaded: bool,
     includes_cookies: bool,
     artists: Vec<ArtistExportItem>,
     filter_rules: FilterRulesConfig,
     ignored_media: Vec<IgnoredMediaRecord>,
+    #[serde(default)]
     downloaded_media: Vec<DownloadedMediaRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     accounts: Option<Vec<StoredAccountRecord>>,
@@ -274,7 +281,7 @@ pub async fn push_webdav_sync(
     let cfg = config.validate_for_request()?;
     ensure_remote_dir(http, &cfg).await?;
 
-    let snapshot = build_local_snapshot(db, cfg.include_cookies)?;
+    let snapshot = build_local_snapshot(db, cfg.include_downloaded, cfg.include_cookies)?;
     let artists_count = snapshot.artists.len();
     let ignored_count = snapshot.ignored_media.len();
     let downloaded_count = snapshot.downloaded_media.len();
@@ -363,10 +370,14 @@ pub async fn pull_webdav_sync(
         detail: format!("解析云端同步快照失败: {e}"),
     })?;
 
-    apply_snapshot_merge(db, &snapshot, cfg.include_cookies)
+    apply_snapshot_merge(db, &snapshot, cfg.include_downloaded, cfg.include_cookies)
 }
 
-fn build_local_snapshot(db: &Database, include_cookies: bool) -> AppResult<SyncSnapshot> {
+fn build_local_snapshot(
+    db: &Database,
+    include_downloaded: bool,
+    include_cookies: bool,
+) -> AppResult<SyncSnapshot> {
     let exported_json = db.export_artists_json()?;
     let artist_payload: ArtistExportPayload =
         serde_json::from_str(&exported_json).map_err(|e| AppError::ParseError {
@@ -374,7 +385,11 @@ fn build_local_snapshot(db: &Database, include_cookies: bool) -> AppResult<SyncS
         })?;
     let filter_rules = db.load_filter_rules()?;
     let ignored_media = db.list_ignored_media(None)?;
-    let downloaded_media = db.list_all_downloaded_media()?;
+    let downloaded_media = if include_downloaded {
+        db.list_all_downloaded_media()?
+    } else {
+        Vec::new()
+    };
 
     let accounts = if include_cookies {
         let mut list = Vec::new();
@@ -391,6 +406,7 @@ fn build_local_snapshot(db: &Database, include_cookies: bool) -> AppResult<SyncS
     Ok(SyncSnapshot {
         schema_version: SYNC_SCHEMA_VERSION,
         exported_at: Utc::now().timestamp(),
+        includes_downloaded: include_downloaded,
         includes_cookies: include_cookies,
         artists: artist_payload.artists,
         filter_rules,
@@ -403,6 +419,7 @@ fn build_local_snapshot(db: &Database, include_cookies: bool) -> AppResult<SyncS
 fn apply_snapshot_merge(
     db: &Database,
     snapshot: &SyncSnapshot,
+    allow_downloaded_import: bool,
     allow_cookie_import: bool,
 ) -> AppResult<WebDavSyncReport> {
     if snapshot.schema_version == 0 || snapshot.schema_version > SYNC_SCHEMA_VERSION {
@@ -444,11 +461,17 @@ fn apply_snapshot_merge(
     }
     let ignored_count = ignore_inputs.len();
 
-    // 4. Merge downloaded media deduplication records (metadata only, no original files)
+    // 4. Optional downloaded media deduplication records (disabled by default; metadata only)
+    // Uses INSERT OR IGNORE + sanitized sentinel path so remote snapshots can never overwrite
+    // local saved_path or inject arbitrary local filesystem paths.
     let mut downloaded_count = 0usize;
-    for rec in &snapshot.downloaded_media {
-        db.record_downloaded_media(rec)?;
-        downloaded_count += 1;
+    if allow_downloaded_import {
+        for rec in &snapshot.downloaded_media {
+            let mut remote_rec = rec.clone();
+            remote_rec.saved_path = crate::storage::REMOTE_SYNCED_SAVED_PATH.to_string();
+            db.insert_downloaded_media_if_absent(&remote_rec)?;
+            downloaded_count += 1;
+        }
     }
 
     // 5. Optional account cookies (strictly requires BOTH remote payload AND local opt-in)
@@ -536,6 +559,7 @@ mod tests {
             url: format!("{}/dav/ArtGlean", server.uri()),
             username: "demo_user".into(),
             password: "demo_app_password".into(),
+            include_downloaded: false,
             include_cookies: false,
         };
         ensure_remote_dir(&http, &cfg).await.unwrap();
@@ -550,6 +574,7 @@ mod tests {
             url: format!("{}/dav/Locked", server.uri()),
             username: "demo_user".into(),
             password: "wrong".into(),
+            include_downloaded: false,
             include_cookies: false,
         };
         assert!(ensure_remote_dir(&http, &bad_cfg).await.is_err());
@@ -631,11 +656,12 @@ mod tests {
             })
             .unwrap();
 
-        // 1. Default mode: include_cookies = false -> MUST NOT upload or import cookies
+        // 1. Default mode: include_downloaded = false & include_cookies = false
         let default_cfg = WebDavConfig {
             url: format!("{}/dav/ArtGlean", server.uri()),
             username: "demo_user".into(),
             password: "demo_password".into(),
+            include_downloaded: false,
             include_cookies: false,
         };
         let pushed = push_webdav_sync(&http, &src_db, &default_cfg)
@@ -643,12 +669,13 @@ mod tests {
             .unwrap();
         assert_eq!(pushed.artists_count, 1);
         assert_eq!(pushed.ignored_count, 1);
-        assert_eq!(pushed.downloaded_count, 1);
+        assert_eq!(pushed.downloaded_count, 0);
         assert_eq!(pushed.accounts_count, 0);
 
-        // Verify uploaded JSON contains ZERO cookie secret
+        // Verify uploaded JSON contains ZERO cookie secret and ZERO downloaded records
         let raw_uploaded = String::from_utf8(store.lock().unwrap().clone().unwrap()).unwrap();
         assert!(!raw_uploaded.contains("secret_demo_sess"));
+        assert!(!raw_uploaded.contains("9002_0"));
 
         let dst_db = Database::open_in_memory().unwrap();
         let pulled = pull_webdav_sync(&http, &dst_db, &default_cfg)
@@ -656,10 +683,10 @@ mod tests {
             .unwrap();
         assert_eq!(pulled.artists_count, 1);
         assert_eq!(pulled.ignored_count, 1);
-        assert_eq!(pulled.downloaded_count, 1);
+        assert_eq!(pulled.downloaded_count, 0);
         assert_eq!(pulled.accounts_count, 0);
         assert!(dst_db.get_account(Platform::Bilibili).unwrap().is_none());
-        assert!(dst_db
+        assert!(!dst_db
             .is_media_downloaded(Platform::Bilibili, "9002_0")
             .unwrap());
         assert_eq!(
@@ -669,20 +696,57 @@ mod tests {
             vec!["9001_0"]
         );
 
-        // 2. Opt-in mode: include_cookies = true -> syncs cookies too
+        // 2. Opt-in mode: include_downloaded = true & include_cookies = true
         let opt_in_cfg = WebDavConfig {
+            include_downloaded: true,
             include_cookies: true,
             ..default_cfg
         };
-        let pushed_with_cookies = push_webdav_sync(&http, &src_db, &opt_in_cfg)
+        let pushed_opt_in = push_webdav_sync(&http, &src_db, &opt_in_cfg)
             .await
             .unwrap();
-        assert_eq!(pushed_with_cookies.accounts_count, 1);
+        assert_eq!(pushed_opt_in.downloaded_count, 1);
+        assert_eq!(pushed_opt_in.accounts_count, 1);
 
-        let pulled_with_cookies = pull_webdav_sync(&http, &dst_db, &opt_in_cfg)
+        let pulled_opt_in = pull_webdav_sync(&http, &dst_db, &opt_in_cfg)
             .await
             .unwrap();
-        assert_eq!(pulled_with_cookies.accounts_count, 1);
+        assert_eq!(pulled_opt_in.downloaded_count, 1);
+        assert_eq!(pulled_opt_in.accounts_count, 1);
         assert!(dst_db.get_account(Platform::Bilibili).unwrap().is_some());
+        assert!(dst_db
+            .is_media_downloaded(Platform::Bilibili, "9002_0")
+            .unwrap());
+        let imported_remote = dst_db
+            .get_downloaded_media(Platform::Bilibili, "9002_0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            imported_remote.saved_path,
+            crate::storage::REMOTE_SYNCED_SAVED_PATH
+        );
+
+        // 3. Pulling again when destination already has its own local path must NOT overwrite local saved_path
+        let local_db = Database::open_in_memory().unwrap();
+        local_db
+            .record_downloaded_media(&DownloadedMediaRecord {
+                platform: Platform::Bilibili,
+                media_id: "9002_0".into(),
+                post_id: "9002".into(),
+                artist_id: "10086".into(),
+                original_url: "https://i0.hdslb.com/bfs/new_dyn/demo.jpg".into(),
+                saved_path: "/local/device/path/9002_0.jpg".into(),
+                downloaded_at: 1_700_000_099,
+            })
+            .unwrap();
+        let pulled_preserve = pull_webdav_sync(&http, &local_db, &opt_in_cfg)
+            .await
+            .unwrap();
+        assert_eq!(pulled_preserve.downloaded_count, 1);
+        let preserved = local_db
+            .get_downloaded_media(Platform::Bilibili, "9002_0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(preserved.saved_path, "/local/device/path/9002_0.jpg");
     }
 }

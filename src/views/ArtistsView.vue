@@ -9,26 +9,25 @@ import {
   Search,
   Trash2,
   Upload,
-  UserCircle2,
   Users,
   X,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
+import AvatarImage from '@/components/ui/AvatarImage.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Input from '@/components/ui/Input.vue'
-import { useAppStore } from '@/stores/app'
 import { useArtistsStore } from '@/stores/artists'
 import type { ArtistRecord } from '@/types/artist'
 import { normalizeAppError } from '@/types/error'
 import type { Platform } from '@/types/media'
+import { mergeKeywords, normalizeMultilineKeywordPaste } from '@/utils/softFilter'
 
 const emit = defineEmits<{
   (e: 'browse-artist', artist: ArtistRecord): void
 }>()
 
-const appStore = useAppStore()
 const artistsStore = useArtistsStore()
 
 const platformFilter = ref<'all' | Platform>('all')
@@ -129,13 +128,20 @@ function openEdit(artist: ArtistRecord) {
   editOpen.value = true
 }
 
+function handleEditTagPaste(event: ClipboardEvent, target: 'exclude' | 'include') {
+  const draft = target === 'exclude' ? excludeDraft : includeDraft
+  const next = normalizeMultilineKeywordPaste(event, draft.value)
+  if (next !== null) {
+    draft.value = next
+  }
+}
+
 function addEditTag(target: 'exclude' | 'include') {
   const draft = target === 'exclude' ? excludeDraft : includeDraft
   const list = target === 'exclude' ? editExcludeKeywords : editIncludeKeywords
-  const kw = draft.value.trim()
-  if (!kw) return
-  if (!list.value.some((k) => k.toLowerCase() === kw.toLowerCase())) {
-    list.value = [...list.value, kw]
+  const { next, addedCount } = mergeKeywords(list.value, draft.value)
+  if (addedCount > 0) {
+    list.value = next
   }
   draft.value = ''
 }
@@ -147,6 +153,8 @@ function removeEditTag(target: 'exclude' | 'include', kw: string) {
 
 async function handleSaveEdit() {
   if (!editingArtist.value) return
+  if (excludeDraft.value.trim()) addEditTag('exclude')
+  if (includeDraft.value.trim()) addEditTag('include')
   savingEdit.value = true
   try {
     await artistsStore.update({
@@ -334,14 +342,12 @@ onMounted(() => {
         <div
           class="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-[#EEF2FA] text-[#3B67C7]"
         >
-          <img
-            v-if="artist.avatarUrl"
-            :src="appStore.proxiedAvatar(artist.avatarUrl)"
+          <AvatarImage
+            :src="artist.avatarUrl"
             :alt="artist.alias || artist.displayName"
-            class="h-full w-full object-cover"
+            icon-class="h-6 w-6"
             loading="lazy"
           />
-          <UserCircle2 v-else class="h-6 w-6" />
         </div>
 
         <div class="min-w-0 flex-1">
@@ -478,8 +484,9 @@ onMounted(() => {
           <div class="flex gap-2">
             <Input
               v-model="excludeDraft"
-              placeholder="命中即隐藏，如：抽奖、转发"
+              placeholder="命中即隐藏，逗号/顿号可填多个，如：抽奖、转发"
               class="h-9 text-xs"
+              @paste="handleEditTagPaste($event, 'exclude')"
               @keydown.enter.prevent="addEditTag('exclude')"
             />
             <Button type="button" variant="tonal" size="sm" @click="addEditTag('exclude')">
@@ -512,8 +519,9 @@ onMounted(() => {
           <div class="flex gap-2">
             <Input
               v-model="includeDraft"
-              placeholder="仅显示包含这些词的动态，如：#摸鱼、#插画"
+              placeholder="仅显示含这些词的动态，逗号/顿号分隔，如：#摸鱼、#插画"
               class="h-9 text-xs"
+              @paste="handleEditTagPaste($event, 'include')"
               @keydown.enter.prevent="addEditTag('include')"
             />
             <Button type="button" variant="tonal" size="sm" @click="addEditTag('include')">

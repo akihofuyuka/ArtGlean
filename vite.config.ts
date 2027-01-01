@@ -12,7 +12,7 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
 export default defineConfig({
   plugins: [vue(), tailwindcss()],
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version ?? '1.0.0'),
+    __APP_VERSION__: JSON.stringify(pkg.version ?? '1.0.1'),
   },
   resolve: {
     preserveSymlinks: true,

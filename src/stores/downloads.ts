@@ -6,6 +6,8 @@ import {
   filterDownloadedMediaIds,
   getDownloadQueue,
   listDownloadHistory,
+  reconcileDownloadedMedia,
+  removeDownloadedMediaRecord,
   retryFailedDownloads,
 } from '@/api/download'
 import { isTauriRuntime } from '@/api/feed'
@@ -44,12 +46,15 @@ export const useDownloadsStore = defineStore('downloads', {
     async init() {
       if (!isTauriRuntime()) return
       try {
-        const [queue, hist] = await Promise.all([getDownloadQueue(), listDownloadHistory(120)])
+        try {
+          await reconcileDownloadedMedia()
+        } catch {
+          // Non-fatal: still load history even if reconciliation fails
+        }
+        const [queue, hist] = await Promise.all([getDownloadQueue(), listDownloadHistory(150)])
         this.tasks = queue.filter((t) => t.state !== 'completed' && t.state !== 'skipped')
         this.history = hist
-        for (const h of hist) {
-          this.downloadedKeys.add(dedupKey(h.platform, h.mediaId))
-        }
+        this.downloadedKeys = new Set(hist.map((h) => dedupKey(h.platform, h.mediaId)))
       } catch {
         // Ignore non-fatal init error
       }
@@ -137,12 +142,32 @@ export const useDownloadsStore = defineStore('downloads', {
       this.tasks = await clearFinishedDownloads()
     },
 
-    async refreshHistory(): Promise<void> {
-      if (!isTauriRuntime()) return
-      this.history = await listDownloadHistory(150)
-      for (const h of this.history) {
-        this.downloadedKeys.add(dedupKey(h.platform, h.mediaId))
+    async refreshHistory(reconcile = false): Promise<number> {
+      if (!isTauriRuntime()) return 0
+      let pruned = 0
+      if (reconcile) {
+        try {
+          pruned = await reconcileDownloadedMedia()
+        } catch {
+          // Keep refreshing even if reconcile fails
+        }
       }
+      const hist = await listDownloadHistory(150)
+      this.history = hist
+      this.downloadedKeys = new Set(hist.map((h) => dedupKey(h.platform, h.mediaId)))
+      return pruned
+    },
+
+    async removeHistoryItem(platform: Platform, mediaId: string): Promise<void> {
+      if (isTauriRuntime()) {
+        await removeDownloadedMediaRecord(platform, mediaId)
+      }
+      this.history = this.history.filter(
+        (h) => !(h.platform === platform && h.mediaId === mediaId),
+      )
+      const next = new Set(this.downloadedKeys)
+      next.delete(dedupKey(platform, mediaId))
+      this.downloadedKeys = next
     },
   },
 })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import {
   AlertCircle,
   Clock,
@@ -29,6 +29,17 @@ const { openSavedLightbox } = usePhotoSwipeLightbox()
 
 const platformFilter = ref<'all' | Platform>('all')
 const viewMode = ref<'grid' | 'list'>('grid')
+const brokenThumbKeys = ref<Set<string>>(new Set())
+
+function thumbKey(item: DownloadedMediaRecord): string {
+  return `${item.platform}:${item.mediaId}`
+}
+
+function markThumbBroken(item: DownloadedMediaRecord) {
+  const next = new Set(brokenThumbKeys.value)
+  next.add(thumbKey(item))
+  brokenThumbKeys.value = next
+}
 
 const filteredHistory = computed(() =>
   downloadsStore.history.filter(
@@ -62,6 +73,10 @@ function formatTime(ts: number): string {
 }
 
 function historyThumbUrl(item: DownloadedMediaRecord): string | undefined {
+  const local = appStore.savedMediaUrl(item.platform, item.mediaId, true)
+  if (local) return local
+
+  // Non-Tauri browser preview fallback only
   const raw = item.originalUrl?.trim()
   if (!raw) return undefined
   if (item.platform === 'bilibili') {
@@ -90,7 +105,16 @@ async function handleClearFailed() {
   toast.info('已清空失败任务')
 }
 
+function isRemoteSyncedPath(path: string): boolean {
+  return path.trim().startsWith('synced://')
+}
+
+function formatSavedPathDisplay(path: string): string {
+  return isRemoteSyncedPath(path) ? '已在其他设备保存' : path
+}
+
 async function handleCopyPath(path: string) {
+  if (isRemoteSyncedPath(path)) return
   const ok = await copyTextToClipboard(path)
   if (ok) {
     toast.success('已复制路径')
@@ -103,8 +127,26 @@ function handleOpenPreview(index: number) {
   openSavedLightbox(filteredHistory.value, index)
 }
 
-onMounted(() => {
-  void downloadsStore.refreshHistory()
+async function handleRefreshHistory(showFeedback = false) {
+  brokenThumbKeys.value = new Set()
+  const pruned = await downloadsStore.refreshHistory(true)
+  if (showFeedback) {
+    if (pruned > 0) {
+      toast.info(`已清理 ${pruned} 条本地已删除或失效的记录`)
+    } else {
+      toast.success('已刷新')
+    }
+  }
+}
+
+async function handleRemoveRecord(item: DownloadedMediaRecord) {
+  await downloadsStore.removeHistoryItem(item.platform, item.mediaId)
+  toast.info('已移出已存记录')
+}
+
+onActivated(() => {
+  window.scrollTo({ top: 0, behavior: 'auto' })
+  void handleRefreshHistory(false)
 })
 </script>
 
@@ -133,7 +175,7 @@ onMounted(() => {
           <button
             type="button"
             aria-label="网格视图"
-            class="flex h-7 w-8 cursor-pointer items-center justify-center rounded-full transition"
+            class="flex h-7 w-8 cursor-pointer items-center justify-center rounded-full transition-all duration-200 ease-out active:scale-95"
             :class="viewMode === 'grid' ? 'bg-[#DAE6FF] text-[#112D63]' : 'text-[#555F73]'"
             @click="viewMode = 'grid'"
           >
@@ -142,7 +184,7 @@ onMounted(() => {
           <button
             type="button"
             aria-label="列表视图"
-            class="flex h-7 w-8 cursor-pointer items-center justify-center rounded-full transition"
+            class="flex h-7 w-8 cursor-pointer items-center justify-center rounded-full transition-all duration-200 ease-out active:scale-95"
             :class="viewMode === 'list' ? 'bg-[#DAE6FF] text-[#112D63]' : 'text-[#555F73]'"
             @click="viewMode = 'list'"
           >
@@ -154,8 +196,9 @@ onMounted(() => {
           variant="outline"
           size="icon"
           class="h-8 w-8"
-          aria-label="刷新"
-          @click="downloadsStore.refreshHistory()"
+          aria-label="刷新并校对本地文件"
+          title="刷新并清理已删除记录"
+          @click="handleRefreshHistory(true)"
         >
           <RefreshCw class="h-3.5 w-3.5" />
         </Button>
@@ -255,7 +298,7 @@ onMounted(() => {
         ] as const"
         :key="tab.id"
         type="button"
-        class="cursor-pointer rounded-full px-3.5 py-1 text-xs font-medium transition"
+        class="cursor-pointer rounded-full px-3.5 py-1 text-xs font-medium transition-all duration-200 ease-out active:scale-95"
         :class="
           platformFilter === tab.id
             ? 'bg-white text-[#112D63] shadow-2xs'
@@ -290,12 +333,13 @@ onMounted(() => {
         @click="handleOpenPreview(idx)"
       >
         <img
-          v-if="historyThumbUrl(item)"
+          v-if="historyThumbUrl(item) && !brokenThumbKeys.has(thumbKey(item))"
           :src="historyThumbUrl(item)"
           :alt="item.mediaId"
           loading="lazy"
           decoding="async"
           class="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
+          @error="markThumbBroken(item)"
         />
         <div v-else class="flex h-full w-full items-center justify-center text-[#8A96AB]">
           <Images class="h-6 w-6" />
@@ -307,15 +351,27 @@ onMounted(() => {
           {{ item.platform === 'bilibili' ? 'B 站' : 'X' }}
         </span>
 
-        <button
-          type="button"
-          aria-label="复制路径"
-          title="复制路径"
-          class="absolute bottom-2 right-2 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/92 text-[#112D63] shadow-xs backdrop-blur-xs transition hover:bg-[#DAE6FF]"
-          @click.stop="handleCopyPath(item.savedPath)"
-        >
-          <Copy class="h-3.5 w-3.5" />
-        </button>
+        <div class="absolute bottom-2 right-2 flex items-center gap-1">
+          <button
+            type="button"
+            aria-label="移出已存记录"
+            title="移出已存记录"
+            class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/92 text-[#7D2622] shadow-xs backdrop-blur-xs transition hover:bg-[#FCE8E6]"
+            @click.stop="handleRemoveRecord(item)"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+          </button>
+          <button
+            v-if="!isRemoteSyncedPath(item.savedPath)"
+            type="button"
+            aria-label="复制路径"
+            title="复制路径"
+            class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/92 text-[#112D63] shadow-xs backdrop-blur-xs transition hover:bg-[#DAE6FF]"
+            @click.stop="handleCopyPath(item.savedPath)"
+          >
+            <Copy class="h-3.5 w-3.5" />
+          </button>
+        </div>
       </article>
     </section>
 
@@ -332,11 +388,12 @@ onMounted(() => {
           @click="handleOpenPreview(idx)"
         >
           <img
-            v-if="historyThumbUrl(item)"
+            v-if="historyThumbUrl(item) && !brokenThumbKeys.has(thumbKey(item))"
             :src="historyThumbUrl(item)"
             :alt="item.mediaId"
             class="h-full w-full object-cover"
             loading="lazy"
+            @error="markThumbBroken(item)"
           />
           <Images v-else class="h-5 w-5" />
         </button>
@@ -349,19 +406,32 @@ onMounted(() => {
             <span class="text-[11px] text-[#667085]">{{ formatTime(item.downloadedAt) }}</span>
           </div>
           <p class="mt-1 select-text break-all font-mono text-[11px] text-[#555F73]">
-            {{ item.savedPath }}
+            {{ formatSavedPathDisplay(item.savedPath) }}
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="icon"
-          class="h-8 w-8 shrink-0"
-          aria-label="复制路径"
-          title="复制路径"
-          @click="handleCopyPath(item.savedPath)"
-        >
-          <Copy class="h-3.5 w-3.5" />
-        </Button>
+        <div class="flex shrink-0 items-center gap-1">
+          <Button
+            variant="outline"
+            size="icon"
+            class="h-8 w-8 text-[#7D2622] hover:bg-[#FCE8E6]"
+            aria-label="移出已存记录"
+            title="移出已存记录"
+            @click="handleRemoveRecord(item)"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            v-if="!isRemoteSyncedPath(item.savedPath)"
+            variant="outline"
+            size="icon"
+            class="h-8 w-8"
+            aria-label="复制路径"
+            title="复制路径"
+            @click="handleCopyPath(item.savedPath)"
+          >
+            <Copy class="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </article>
     </section>
   </div>

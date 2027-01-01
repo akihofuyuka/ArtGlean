@@ -93,6 +93,9 @@ async function probeRemote(silent = false) {
     const saved = await saveWebDavConfig(draft.value)
     draft.value = { ...saved }
     emit('updated', saved)
+    if (!saved.includeDownloaded) {
+      void downloadsStore.refreshHistory(true)
+    }
     const status = await testWebDavConnection(saved)
     remoteStatus.value = status
     if (!silent) {
@@ -117,9 +120,11 @@ async function handlePush() {
     emit('updated', { ...draft.value })
     const parts = [
       `${report.artistsCount} 位画师`,
-      `${report.downloadedCount} 条已存`,
       `${report.ignoredCount} 条忽略`,
     ]
+    if (report.downloadedCount > 0) {
+      parts.push(`${report.downloadedCount} 条已存`)
+    }
     if (report.accountsCount > 0) {
       parts.push(`${report.accountsCount} 个账号凭据`)
     }
@@ -145,7 +150,7 @@ async function handlePull() {
     // Refresh local stores immediately so pulled data takes effect right away
     await Promise.all([
       artistsStore.refresh(),
-      downloadsStore.refreshHistory(),
+      downloadsStore.refreshHistory(true),
       filterStore.init(),
     ])
     if (report.accountsCount > 0) {
@@ -157,9 +162,11 @@ async function handlePull() {
 
     const parts = [
       `${report.artistsCount} 位画师`,
-      `${report.downloadedCount} 条已存`,
       `${report.ignoredCount} 条忽略`,
     ]
+    if (report.downloadedCount > 0) {
+      parts.push(`${report.downloadedCount} 条已存`)
+    }
     if (report.accountsCount > 0) {
       parts.push(`${report.accountsCount} 个账号`)
     }
@@ -219,7 +226,7 @@ async function handlePull() {
         </div>
 
         <p class="text-[11px] text-[#555F73]">
-          同步画师订阅、筛选规则、忽略与已存记录（不同步原图）
+          默认同步画师订阅、筛选规则与忽略记录（不同步原图，已存记录可按需开启）
         </p>
       </div>
 
@@ -259,6 +266,21 @@ async function handlePull() {
               <Eye v-else class="h-3.5 w-3.5" />
             </button>
           </div>
+        </div>
+
+        <!-- Optional Downloaded Dedup Sync Toggle (OFF by default) -->
+        <div class="space-y-1.5 rounded-2xl bg-[#F6F8FC] p-3">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-medium text-[#1B1E28]">同时同步已存记录</span>
+              <Badge v-if="!draft.includeDownloaded" variant="secondary">默认关闭</Badge>
+              <Badge v-else variant="default">已开启</Badge>
+            </div>
+            <Switch v-model="draft.includeDownloaded" />
+          </div>
+          <p class="text-[11px] leading-relaxed text-[#555F73]">
+            仅同步跨设备“已存”去重标记（不同步原图文件）。关闭时各设备独立记录本地已存文件。
+          </p>
         </div>
 
         <!-- Optional Cookie Sync Toggle (OFF by default + explicit risk warning) -->
