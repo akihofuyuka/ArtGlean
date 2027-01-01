@@ -59,7 +59,9 @@ pub async fn refresh_x_graphql_config(
         .x_config()
         .refresh_from_remote(&http, &remote_url)
         .await?;
-    state.db().save_x_remote_config_url(&remote_url)?;
+    state
+        .db()
+        .save_x_remote_config_url(snapshot.remote_url.as_deref().unwrap_or(""))?;
     Ok(snapshot)
 }
 

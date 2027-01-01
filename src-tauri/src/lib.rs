@@ -74,8 +74,9 @@ pub fn run() {
             let main_webview_dir = dirs.main_webview_dir.clone();
             let state = AppState::initialize(dirs)?;
 
-            // Silently refresh X GraphQL remote config on startup if a custom remote URL is saved.
-            if let Ok(Some(remote_url)) = state.db().load_x_remote_config_url() {
+            // Silently refresh X GraphQL remote config on startup only when the user
+            // explicitly configured a custom remote subscription URL.
+            if let Some(remote_url) = state.x_config().current().remote_url {
                 let http = state.http();
                 let x_config = state.x_config().clone();
                 tauri::async_runtime::spawn(async move {

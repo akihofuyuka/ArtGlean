@@ -263,6 +263,13 @@ impl Database {
         }
     }
 
+    pub fn delete_setting(&self, key: &str) -> AppResult<()> {
+        let conn = self.conn.lock().expect("SQLite lock poisoned");
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])
+            .map_err(map_sql_err)?;
+        Ok(())
+    }
+
     pub fn load_proxy_config(&self) -> AppResult<ProxyConfig> {
         Ok(self
             .get_setting::<ProxyConfig>(SETTING_PROXY_CONFIG)?
@@ -274,11 +281,19 @@ impl Database {
     }
 
     pub fn load_x_remote_config_url(&self) -> AppResult<Option<String>> {
-        self.get_setting::<String>(SETTING_X_REMOTE_URL)
+        Ok(self
+            .get_setting::<String>(SETTING_X_REMOTE_URL)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
     }
 
     pub fn save_x_remote_config_url(&self, url: &str) -> AppResult<()> {
-        self.set_setting(SETTING_X_REMOTE_URL, &url.trim().to_string())
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.delete_setting(SETTING_X_REMOTE_URL)
+        } else {
+            self.set_setting(SETTING_X_REMOTE_URL, &trimmed.to_string())
+        }
     }
 }
 
@@ -353,6 +368,9 @@ mod tests {
             reopened.load_x_remote_config_url().unwrap().as_deref(),
             Some("https://example.com/x_config.json")
         );
+
+        reopened.save_x_remote_config_url("   ").unwrap();
+        assert!(reopened.load_x_remote_config_url().unwrap().is_none());
 
         reopened.delete_account(Platform::Bilibili).unwrap();
         assert!(reopened.get_account(Platform::Bilibili).unwrap().is_none());

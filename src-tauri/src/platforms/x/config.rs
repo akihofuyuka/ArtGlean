@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use crate::error::{AppError, AppResult};
 use crate::net::classify_reqwest_error;
@@ -13,8 +15,32 @@ use crate::net::classify_reqwest_error;
 pub const EMBEDDED_X_GRAPHQL_CONFIG: &str =
     include_str!("../../../resources/x_graphql_config.json");
 
+/// Official repository raw URL used when checking for X interface config updates without a custom URL.
+pub const DEFAULT_X_REMOTE_CONFIG_URL: &str =
+    "https://raw.githubusercontent.com/akihofuyuka/ArtGlean/main/src-tauri/resources/x_graphql_config.json";
+
+/// Maximum accepted remote X GraphQL config response size (1 MiB).
+const MAX_REMOTE_CONFIG_BYTES: usize = 1024 * 1024;
+
 const REMOTE_CACHE_FILENAME: &str = "x_graphql_remote_cache.json";
 const MANUAL_OVERRIDE_FILENAME: &str = "x_graphql_manual_override.json";
+
+/// Resolves a user-supplied remote config URL into `(fetch_url, custom_url_to_persist)`.
+/// Blank input or the built-in official URL resolves to `DEFAULT_X_REMOTE_CONFIG_URL`
+/// with `custom_url_to_persist = None`, so using the official one-click update does not
+/// register a background startup remote subscription.
+pub fn resolve_remote_config_url(input: &str) -> (String, Option<String>) {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_X_REMOTE_CONFIG_URL {
+        (DEFAULT_X_REMOTE_CONFIG_URL.to_string(), None)
+    } else {
+        (trimmed.to_string(), Some(trimmed.to_string()))
+    }
+}
+
+fn normalize_custom_remote_url(remote_url: Option<String>) -> Option<String> {
+    remote_url.and_then(|s| resolve_remote_config_url(&s).1)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct XGraphqlConfig {
@@ -53,7 +79,8 @@ impl XGraphqlConfig {
     }
 
     pub fn from_json_str(raw: &str) -> AppResult<Self> {
-        let parsed: Self = serde_json::from_str(raw).map_err(|e| AppError::InvalidInput {
+        let cleaned = raw.trim_start_matches('\u{feff}');
+        let parsed: Self = serde_json::from_str(cleaned).map_err(|e| AppError::InvalidInput {
             message: format!("X GraphQL 配置 JSON 格式不正确: {e}"),
         })?;
         parsed.validate()?;
@@ -66,11 +93,7 @@ impl XGraphqlConfig {
                 message: "X 配置缺少 version 字段".to_string(),
             });
         }
-        if !self.api_base_url.starts_with("http://") && !self.api_base_url.starts_with("https://") {
-            return Err(AppError::InvalidInput {
-                message: format!("X 配置 api_base_url 无效: {}", self.api_base_url),
-            });
-        }
+        validate_api_base_url(&self.api_base_url)?;
         if self.bearer_token.trim().is_empty() {
             return Err(AppError::InvalidInput {
                 message: "X 配置缺少 bearer_token".to_string(),
@@ -80,6 +103,43 @@ impl XGraphqlConfig {
         validate_endpoint("user_by_screen_name", &self.endpoints.user_by_screen_name)?;
         Ok(())
     }
+}
+
+fn validate_api_base_url(raw: &str) -> AppResult<()> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| AppError::InvalidInput {
+        message: format!("X 配置 api_base_url 无效: {raw}"),
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 api_base_url 必须使用 https://: {raw}"),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 api_base_url 不允许包含凭据信息: {raw}"),
+        });
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err(AppError::InvalidInput {
+                message: format!("X 配置 api_base_url 不允许使用非标准端口: {raw}"),
+            });
+        }
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com");
+    if !allowed {
+        return Err(AppError::InvalidInput {
+            message: format!("X 配置 api_base_url 仅允许官方域名（x.com / twitter.com）: {raw}"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_endpoint(label: &str, spec: &XEndpointSpec) -> AppResult<()> {
@@ -111,6 +171,8 @@ pub struct XConfigSnapshot {
     pub source: XConfigSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_version: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,11 +185,13 @@ struct ConfigLayers {
 
 impl ConfigLayers {
     fn snapshot(&self) -> XConfigSnapshot {
+        let remote_version = self.remote_cache.as_ref().map(|c| c.version.clone());
         if let Some(ref manual) = self.manual_override {
             return XConfigSnapshot {
                 config: manual.clone(),
                 source: XConfigSource::ManualOverride,
                 remote_url: self.remote_url.clone(),
+                remote_version,
             };
         }
         if let Some(ref remote) = self.remote_cache {
@@ -135,12 +199,14 @@ impl ConfigLayers {
                 config: remote.clone(),
                 source: XConfigSource::RemoteCache,
                 remote_url: self.remote_url.clone(),
+                remote_version,
             };
         }
         XConfigSnapshot {
             config: self.embedded.clone(),
             source: XConfigSource::EmbeddedFallback,
             remote_url: self.remote_url.clone(),
+            remote_version,
         }
     }
 }
@@ -150,6 +216,7 @@ impl ConfigLayers {
 pub struct XConfigManager {
     storage_dir: Option<PathBuf>,
     layers: RwLock<ConfigLayers>,
+    refresh_seq: AtomicU64,
 }
 
 impl XConfigManager {
@@ -164,6 +231,7 @@ impl XConfigManager {
                 manual_override: None,
                 remote_url: None,
             }),
+            refresh_seq: AtomicU64::new(0),
         }
     }
 
@@ -180,8 +248,9 @@ impl XConfigManager {
                 embedded,
                 remote_cache,
                 manual_override,
-                remote_url,
+                remote_url: normalize_custom_remote_url(remote_url),
             }),
+            refresh_seq: AtomicU64::new(0),
         }
     }
 
@@ -193,21 +262,24 @@ impl XConfigManager {
     }
 
     /// Silently fetches and validates an updated X GraphQL JSON config from `remote_url`.
-    /// On network or schema errors, keeps the existing working config untouched.
+    /// Blank input falls back to `DEFAULT_X_REMOTE_CONFIG_URL`.
+    /// On network, size-limit, or schema errors, keeps the existing working config untouched.
     pub async fn refresh_from_remote(
         &self,
         http: &Client,
         remote_url: &str,
     ) -> AppResult<XConfigSnapshot> {
-        let trimmed = remote_url.trim();
-        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        let (fetch_url, custom_url) = resolve_remote_config_url(remote_url);
+        if !fetch_url.starts_with("http://") && !fetch_url.starts_with("https://") {
             return Err(AppError::InvalidInput {
-                message: format!("远端配置地址必须以 http:// 或 https:// 开头：{trimmed}"),
+                message: format!("远端配置地址必须以 http:// 或 https:// 开头：{fetch_url}"),
             });
         }
 
-        let resp = http
-            .get(trimmed)
+        let seq = self.refresh_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let mut resp = http
+            .get(&fetch_url)
             .header("Accept", "application/json")
             .send()
             .await
@@ -219,16 +291,47 @@ impl XConfigManager {
             });
         }
 
-        let body = resp.text().await.map_err(classify_reqwest_error)?;
+        if let Some(content_len) = resp.content_length() {
+            if content_len > MAX_REMOTE_CONFIG_BYTES as u64 {
+                return Err(AppError::InvalidInput {
+                    message: format!(
+                        "远端 X 配置文件过大（超过 {} MB）",
+                        MAX_REMOTE_CONFIG_BYTES / (1024 * 1024)
+                    ),
+                });
+            }
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(classify_reqwest_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_CONFIG_BYTES {
+                return Err(AppError::InvalidInput {
+                    message: format!(
+                        "远端 X 配置文件过大（超过 {} MB）",
+                        MAX_REMOTE_CONFIG_BYTES / (1024 * 1024)
+                    ),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        let body = String::from_utf8(bytes).map_err(|_| AppError::InvalidInput {
+            message: "远端 X 配置不是有效的 UTF-8 文本".to_string(),
+        })?;
         let validated = XGraphqlConfig::from_json_str(&body)?;
+
+        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
+        if self.refresh_seq.load(Ordering::SeqCst) != seq {
+            // A newer refresh was initiated while this request was in flight; discard stale result.
+            return Ok(guard.snapshot());
+        }
 
         if let Some(ref dir) = self.storage_dir {
             write_config_file(&dir.join(REMOTE_CACHE_FILENAME), &validated)?;
         }
 
-        let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
         guard.remote_cache = Some(validated);
-        guard.remote_url = Some(trimmed.to_string());
+        guard.remote_url = custom_url;
         Ok(guard.snapshot())
     }
 
@@ -351,12 +454,14 @@ mod tests {
             "REMOTE_NEW_QUERY_ID"
         );
 
-        // 4. Manual override takes highest priority over remote cache.
+        // 4. Manual override takes highest priority over remote cache while preserving remote_version.
         let mut manual_cfg = remote_cfg.clone();
+        manual_cfg.version = "2027.01.manual".into();
         manual_cfg.endpoints.user_media.query_id = "MANUAL_OVERRIDE_ID".into();
         let manual_json = serde_json::to_string(&manual_cfg).unwrap();
         let after_manual = manager.set_manual_override(&manual_json).unwrap();
         assert_eq!(after_manual.source, XConfigSource::ManualOverride);
+        assert_eq!(after_manual.remote_version.as_deref(), Some("2027.01.remote"));
         assert_eq!(
             after_manual.config.endpoints.user_media.query_id,
             "MANUAL_OVERRIDE_ID"
@@ -373,5 +478,103 @@ mod tests {
             "REMOTE_NEW_QUERY_ID"
         );
         assert_ne!(original_qid, "REMOTE_NEW_QUERY_ID");
+    }
+
+    #[test]
+    fn resolve_remote_config_url_falls_back_to_default_without_persisting_custom() {
+        let (url, custom) = resolve_remote_config_url("   ");
+        assert_eq!(url, DEFAULT_X_REMOTE_CONFIG_URL);
+        assert!(custom.is_none());
+
+        let (url, custom) = resolve_remote_config_url(DEFAULT_X_REMOTE_CONFIG_URL);
+        assert_eq!(url, DEFAULT_X_REMOTE_CONFIG_URL);
+        assert!(custom.is_none());
+
+        let (url, custom) = resolve_remote_config_url("  https://example.com/custom.json  ");
+        assert_eq!(url, "https://example.com/custom.json");
+        assert_eq!(custom.as_deref(), Some("https://example.com/custom.json"));
+
+        // Loading a manager with the built-in default URL stored in old DB normalizes it away.
+        let dir = tempdir().unwrap();
+        let mgr = XConfigManager::load_from_dir(
+            dir.path().to_path_buf(),
+            Some(DEFAULT_X_REMOTE_CONFIG_URL.to_string()),
+        );
+        assert!(mgr.current().remote_url.is_none());
+    }
+
+    #[test]
+    fn validate_api_base_url_blocks_untrusted_hosts_and_schemes() {
+        assert!(validate_api_base_url("https://x.com/i/api").is_ok());
+        assert!(validate_api_base_url("https://api.x.com/i/api").is_ok());
+        assert!(validate_api_base_url("https://twitter.com/i/api").is_ok());
+        assert!(validate_api_base_url("https://api.twitter.com/i/api").is_ok());
+
+        assert!(validate_api_base_url("http://x.com/i/api").is_err());
+        assert!(validate_api_base_url("https://evil.com/i/api").is_err());
+        assert!(validate_api_base_url("https://x.com.evil.com/i/api").is_err());
+        assert!(validate_api_base_url("https://x.com:8443/i/api").is_err());
+        assert!(validate_api_base_url("https://user@x.com/i/api").is_err());
+    }
+
+    #[tokio::test]
+    async fn refresh_from_remote_rejects_oversized_response_with_and_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let manager = XConfigManager::load_from_dir(dir.path().to_path_buf(), None);
+        let http = build_http_client(&ProxyConfig::Disabled, Duration::from_secs(10)).unwrap();
+
+        // 1. With Content-Length header (wiremock).
+        let server = MockServer::start().await;
+        let huge_body = "x".repeat(MAX_REMOTE_CONFIG_BYTES + 128);
+        Mock::given(method("GET"))
+            .and(path("/too_big.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(huge_body))
+            .mount(&server)
+            .await;
+
+        let err = manager
+            .refresh_from_remote(&http, &format!("{}/too_big.json", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidInput { .. }));
+        assert_eq!(manager.current().source, XConfigSource::EmbeddedFallback);
+
+        // 2. Chunked streaming response WITHOUT Content-Length header.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let chunk = vec![b'a'; 64 * 1024];
+                let chunk_header = format!("{:x}\r\n", chunk.len());
+                // Send > 1 MiB in 64 KiB chunks.
+                for _ in 0..18 {
+                    if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                        || stream.write_all(&chunk).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let err = manager
+            .refresh_from_remote(&http, &format!("http://{addr}/chunked_too_big.json"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidInput { .. }));
+        assert_eq!(manager.current().source, XConfigSource::EmbeddedFallback);
+        let _ = server_task.await;
     }
 }
