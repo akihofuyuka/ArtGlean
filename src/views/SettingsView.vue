@@ -2,13 +2,16 @@
 import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import {
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Cloud,
   CloudDownload,
   Copy,
   FolderOpen,
   Globe,
   Info,
+  RefreshCw,
   RotateCcw,
   Save,
 } from 'lucide-vue-next'
@@ -103,6 +106,7 @@ const savingProxy = ref(false)
 // X config sheet state
 const remoteConfigUrl = ref(store.xConfig?.remoteUrl ?? '')
 const overrideJson = ref('')
+const showXAdvanced = ref(false)
 const showOverrideEditor = ref(false)
 const busyConfig = ref(false)
 
@@ -140,9 +144,17 @@ watch(
 watch(
   () => store.xConfig?.remoteUrl,
   (val) => {
-    if (val && !remoteConfigUrl.value) remoteConfigUrl.value = val
+    if (!xConfigSheetOpen.value) {
+      remoteConfigUrl.value = val ?? ''
+    }
   },
 )
+
+watch(xConfigSheetOpen, (open) => {
+  if (open) {
+    remoteConfigUrl.value = store.xConfig?.remoteUrl ?? ''
+  }
+})
 
 function openAccountSheet(platform: Platform) {
   activeAccountPlatform.value = platform
@@ -242,13 +254,29 @@ async function handleSaveProxy() {
 async function handleRefreshRemoteXConfig() {
   busyConfig.value = true
   try {
+    const prevVersion = store.xConfig?.remoteVersion ?? store.xConfig?.config.version
     const snapshot = await refreshXGraphqlConfig(remoteConfigUrl.value.trim())
     store.xConfig = snapshot
-    toast.success(`已更新至 ${snapshot.config.version}`)
+    remoteConfigUrl.value = snapshot.remoteUrl ?? ''
+    const fetchedVersion = snapshot.remoteVersion ?? snapshot.config.version
+    if (snapshot.source === 'manualOverride') {
+      toast.info(`远端配置已拉取（${fetchedVersion}），当前仍使用手动覆盖`)
+    } else if (prevVersion && prevVersion === fetchedVersion) {
+      toast.success(`已是最新版本（${fetchedVersion}）`)
+    } else {
+      toast.success(`已更新至 ${fetchedVersion}`)
+    }
   } catch (err) {
     toast.error(normalizeAppError(err).message)
   } finally {
     busyConfig.value = false
+  }
+}
+
+function toggleOverrideEditor() {
+  showOverrideEditor.value = !showOverrideEditor.value
+  if (showOverrideEditor.value && !overrideJson.value.trim() && store.xConfig?.config) {
+    overrideJson.value = JSON.stringify(store.xConfig.config, null, 2)
   }
 }
 
@@ -566,42 +594,31 @@ async function handleClearOverride() {
       <div class="space-y-4">
         <div
           v-if="store.xConfig"
-          class="flex items-center justify-between rounded-2xl bg-[#F6F8FC] px-3.5 py-2.5 text-xs"
+          class="space-y-2 rounded-2xl bg-[#F4F7FC] p-3.5 text-xs"
         >
-          <span class="text-[#555F73]">当前版本</span>
-          <Badge variant="secondary">
-            {{ store.xConfig.config.version }} · {{ configSourceLabel }}
-          </Badge>
-        </div>
-
-        <div class="space-y-1.5">
-          <label class="block text-xs font-medium text-[#555F73]">远端配置订阅地址</label>
-          <div class="flex min-w-0 gap-2">
-            <Input
-              v-model="remoteConfigUrl"
-              type="url"
-              placeholder="输入 JSON 配置 URL"
-              class="min-w-0 flex-1 text-xs"
-            />
-            <Button
-              size="sm"
-              class="h-10 shrink-0"
-              :disabled="busyConfig || !remoteConfigUrl.trim()"
-              @click="handleRefreshRemoteXConfig"
-            >
-              更新
-            </Button>
+          <div class="flex items-center justify-between">
+            <span class="text-[#555F73]">当前版本</span>
+            <Badge variant="secondary">
+              {{ store.xConfig.config.version }} · {{ configSourceLabel }}
+            </Badge>
           </div>
+          <p class="leading-relaxed text-[#555F73]">
+            正常使用时无需修改，仅在 X 突然刷不出图时点下方按钮更新即可。
+          </p>
         </div>
 
-        <div class="flex flex-wrap gap-2 border-t border-[#EEF2FA] pt-3">
-          <Button variant="outline" size="sm" @click="showOverrideEditor = !showOverrideEditor">
-            {{ showOverrideEditor ? '收起 JSON' : '手动覆盖 JSON' }}
+        <div class="flex flex-wrap items-center gap-2">
+          <Button
+            class="flex-1"
+            :disabled="busyConfig"
+            @click="handleRefreshRemoteXConfig"
+          >
+            <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': busyConfig }" />
+            <span>{{ busyConfig ? '检查更新中...' : '检查更新' }}</span>
           </Button>
           <Button
             v-if="store.xConfig?.source === 'manualOverride'"
-            variant="destructive"
-            size="sm"
+            variant="outline"
             :disabled="busyConfig"
             @click="handleClearOverride"
           >
@@ -610,21 +627,62 @@ async function handleClearOverride() {
           </Button>
         </div>
 
-        <div v-if="showOverrideEditor" class="space-y-2.5">
-          <textarea
-            v-model="overrideJson"
-            rows="6"
-            placeholder="粘贴 JSON 配置内容"
-            class="box-border w-full min-w-0 max-w-full rounded-2xl border border-[#D6DEEC] bg-[#F6F8FC] p-2.5 font-mono text-xs outline-none focus:border-[#3B67C7] focus:bg-white"
-          />
-          <div class="flex justify-end">
-            <Button
-              size="sm"
-              :disabled="busyConfig || !overrideJson.trim()"
-              @click="handleApplyManualOverride"
-            >
-              应用配置
-            </Button>
+        <!-- Collapsible Advanced Options -->
+        <div class="overflow-hidden rounded-2xl bg-[#F4F7FC]">
+          <button
+            type="button"
+            class="flex w-full cursor-pointer items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-[#555F73] transition hover:text-[#1B1E28]"
+            @click="showXAdvanced = !showXAdvanced"
+          >
+            <span>高级选项（自定义源 / 手动编辑）</span>
+            <ChevronUp v-if="showXAdvanced" class="h-4 w-4" />
+            <ChevronDown v-else class="h-4 w-4" />
+          </button>
+
+          <div v-if="showXAdvanced" class="space-y-3 border-t border-[#E7EDF7] p-3.5">
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <label class="block text-xs font-medium text-[#555F73]">自定义订阅地址</label>
+                <button
+                  v-if="remoteConfigUrl.trim()"
+                  type="button"
+                  class="cursor-pointer text-[11px] font-medium text-[#3B67C7] hover:underline"
+                  @click="remoteConfigUrl = ''"
+                >
+                  恢复官方地址
+                </button>
+              </div>
+              <Input
+                v-model="remoteConfigUrl"
+                type="url"
+                placeholder="留空则使用官方默认地址"
+                class="bg-white font-mono text-xs"
+              />
+            </div>
+
+            <div class="space-y-2 border-t border-[#E7EDF7] pt-3">
+              <Button variant="outline" size="sm" class="bg-white" @click="toggleOverrideEditor">
+                {{ showOverrideEditor ? '收起 JSON 编辑器' : '手动编辑配置 JSON' }}
+              </Button>
+
+              <div v-if="showOverrideEditor" class="space-y-2">
+                <textarea
+                  v-model="overrideJson"
+                  rows="8"
+                  placeholder="粘贴或编辑 JSON 配置内容"
+                  class="box-border w-full min-w-0 max-w-full rounded-2xl border border-[#D6DEEC] bg-white p-2.5 font-mono text-[11px] leading-relaxed outline-none focus:border-[#3B67C7]"
+                />
+                <div class="flex justify-end">
+                  <Button
+                    size="sm"
+                    :disabled="busyConfig || !overrideJson.trim()"
+                    @click="handleApplyManualOverride"
+                  >
+                    应用配置
+                  </Button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>

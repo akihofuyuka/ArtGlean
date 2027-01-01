@@ -13,8 +13,32 @@ use crate::net::classify_reqwest_error;
 pub const EMBEDDED_X_GRAPHQL_CONFIG: &str =
     include_str!("../../../resources/x_graphql_config.json");
 
+/// Official repository raw URL used when checking for X interface config updates without a custom URL.
+pub const DEFAULT_X_REMOTE_CONFIG_URL: &str =
+    "https://raw.githubusercontent.com/akihofuyuka/ArtGlean/main/src-tauri/resources/x_graphql_config.json";
+
+/// Maximum accepted remote X GraphQL config response size (1 MiB).
+const MAX_REMOTE_CONFIG_BYTES: usize = 1024 * 1024;
+
 const REMOTE_CACHE_FILENAME: &str = "x_graphql_remote_cache.json";
 const MANUAL_OVERRIDE_FILENAME: &str = "x_graphql_manual_override.json";
+
+/// Resolves a user-supplied remote config URL into `(fetch_url, custom_url_to_persist)`.
+/// Blank input or the built-in official URL resolves to `DEFAULT_X_REMOTE_CONFIG_URL`
+/// with `custom_url_to_persist = None`, so using the official one-click update does not
+/// register a background startup remote subscription.
+pub fn resolve_remote_config_url(input: &str) -> (String, Option<String>) {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_X_REMOTE_CONFIG_URL {
+        (DEFAULT_X_REMOTE_CONFIG_URL.to_string(), None)
+    } else {
+        (trimmed.to_string(), Some(trimmed.to_string()))
+    }
+}
+
+fn normalize_custom_remote_url(remote_url: Option<String>) -> Option<String> {
+    remote_url.and_then(|s| resolve_remote_config_url(&s).1)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct XGraphqlConfig {
@@ -53,7 +77,8 @@ impl XGraphqlConfig {
     }
 
     pub fn from_json_str(raw: &str) -> AppResult<Self> {
-        let parsed: Self = serde_json::from_str(raw).map_err(|e| AppError::InvalidInput {
+        let cleaned = raw.trim_start_matches('\u{feff}');
+        let parsed: Self = serde_json::from_str(cleaned).map_err(|e| AppError::InvalidInput {
             message: format!("X GraphQL 配置 JSON 格式不正确: {e}"),
         })?;
         parsed.validate()?;
@@ -111,6 +136,8 @@ pub struct XConfigSnapshot {
     pub source: XConfigSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_version: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,11 +150,13 @@ struct ConfigLayers {
 
 impl ConfigLayers {
     fn snapshot(&self) -> XConfigSnapshot {
+        let remote_version = self.remote_cache.as_ref().map(|c| c.version.clone());
         if let Some(ref manual) = self.manual_override {
             return XConfigSnapshot {
                 config: manual.clone(),
                 source: XConfigSource::ManualOverride,
                 remote_url: self.remote_url.clone(),
+                remote_version,
             };
         }
         if let Some(ref remote) = self.remote_cache {
@@ -135,12 +164,14 @@ impl ConfigLayers {
                 config: remote.clone(),
                 source: XConfigSource::RemoteCache,
                 remote_url: self.remote_url.clone(),
+                remote_version,
             };
         }
         XConfigSnapshot {
             config: self.embedded.clone(),
             source: XConfigSource::EmbeddedFallback,
             remote_url: self.remote_url.clone(),
+            remote_version,
         }
     }
 }
@@ -180,7 +211,7 @@ impl XConfigManager {
                 embedded,
                 remote_cache,
                 manual_override,
-                remote_url,
+                remote_url: normalize_custom_remote_url(remote_url),
             }),
         }
     }
@@ -193,21 +224,22 @@ impl XConfigManager {
     }
 
     /// Silently fetches and validates an updated X GraphQL JSON config from `remote_url`.
-    /// On network or schema errors, keeps the existing working config untouched.
+    /// Blank input falls back to `DEFAULT_X_REMOTE_CONFIG_URL`.
+    /// On network, size-limit, or schema errors, keeps the existing working config untouched.
     pub async fn refresh_from_remote(
         &self,
         http: &Client,
         remote_url: &str,
     ) -> AppResult<XConfigSnapshot> {
-        let trimmed = remote_url.trim();
-        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        let (fetch_url, custom_url) = resolve_remote_config_url(remote_url);
+        if !fetch_url.starts_with("http://") && !fetch_url.starts_with("https://") {
             return Err(AppError::InvalidInput {
-                message: format!("远端配置地址必须以 http:// 或 https:// 开头：{trimmed}"),
+                message: format!("远端配置地址必须以 http:// 或 https:// 开头：{fetch_url}"),
             });
         }
 
-        let resp = http
-            .get(trimmed)
+        let mut resp = http
+            .get(&fetch_url)
             .header("Accept", "application/json")
             .send()
             .await
@@ -219,7 +251,33 @@ impl XConfigManager {
             });
         }
 
-        let body = resp.text().await.map_err(classify_reqwest_error)?;
+        if let Some(content_len) = resp.content_length() {
+            if content_len > MAX_REMOTE_CONFIG_BYTES as u64 {
+                return Err(AppError::InvalidInput {
+                    message: format!(
+                        "远端 X 配置文件过大（超过 {} MB）",
+                        MAX_REMOTE_CONFIG_BYTES / (1024 * 1024)
+                    ),
+                });
+            }
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(classify_reqwest_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_CONFIG_BYTES {
+                return Err(AppError::InvalidInput {
+                    message: format!(
+                        "远端 X 配置文件过大（超过 {} MB）",
+                        MAX_REMOTE_CONFIG_BYTES / (1024 * 1024)
+                    ),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        let body = String::from_utf8(bytes).map_err(|_| AppError::InvalidInput {
+            message: "远端 X 配置不是有效的 UTF-8 文本".to_string(),
+        })?;
         let validated = XGraphqlConfig::from_json_str(&body)?;
 
         if let Some(ref dir) = self.storage_dir {
@@ -228,7 +286,7 @@ impl XConfigManager {
 
         let mut guard = self.layers.write().expect("XConfigManager lock poisoned");
         guard.remote_cache = Some(validated);
-        guard.remote_url = Some(trimmed.to_string());
+        guard.remote_url = custom_url;
         Ok(guard.snapshot())
     }
 
@@ -351,12 +409,14 @@ mod tests {
             "REMOTE_NEW_QUERY_ID"
         );
 
-        // 4. Manual override takes highest priority over remote cache.
+        // 4. Manual override takes highest priority over remote cache while preserving remote_version.
         let mut manual_cfg = remote_cfg.clone();
+        manual_cfg.version = "2027.01.manual".into();
         manual_cfg.endpoints.user_media.query_id = "MANUAL_OVERRIDE_ID".into();
         let manual_json = serde_json::to_string(&manual_cfg).unwrap();
         let after_manual = manager.set_manual_override(&manual_json).unwrap();
         assert_eq!(after_manual.source, XConfigSource::ManualOverride);
+        assert_eq!(after_manual.remote_version.as_deref(), Some("2027.01.remote"));
         assert_eq!(
             after_manual.config.endpoints.user_media.query_id,
             "MANUAL_OVERRIDE_ID"
@@ -373,5 +433,50 @@ mod tests {
             "REMOTE_NEW_QUERY_ID"
         );
         assert_ne!(original_qid, "REMOTE_NEW_QUERY_ID");
+    }
+
+    #[test]
+    fn resolve_remote_config_url_falls_back_to_default_without_persisting_custom() {
+        let (url, custom) = resolve_remote_config_url("   ");
+        assert_eq!(url, DEFAULT_X_REMOTE_CONFIG_URL);
+        assert!(custom.is_none());
+
+        let (url, custom) = resolve_remote_config_url(DEFAULT_X_REMOTE_CONFIG_URL);
+        assert_eq!(url, DEFAULT_X_REMOTE_CONFIG_URL);
+        assert!(custom.is_none());
+
+        let (url, custom) = resolve_remote_config_url("  https://example.com/custom.json  ");
+        assert_eq!(url, "https://example.com/custom.json");
+        assert_eq!(custom.as_deref(), Some("https://example.com/custom.json"));
+
+        // Loading a manager with the built-in default URL stored in old DB normalizes it away.
+        let dir = tempdir().unwrap();
+        let mgr = XConfigManager::load_from_dir(
+            dir.path().to_path_buf(),
+            Some(DEFAULT_X_REMOTE_CONFIG_URL.to_string()),
+        );
+        assert!(mgr.current().remote_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_from_remote_rejects_oversized_response() {
+        let dir = tempdir().unwrap();
+        let manager = XConfigManager::load_from_dir(dir.path().to_path_buf(), None);
+        let server = MockServer::start().await;
+
+        let huge_body = "x".repeat(MAX_REMOTE_CONFIG_BYTES + 128);
+        Mock::given(method("GET"))
+            .and(path("/too_big.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(huge_body))
+            .mount(&server)
+            .await;
+
+        let http = build_http_client(&ProxyConfig::Disabled, Duration::from_secs(10)).unwrap();
+        let err = manager
+            .refresh_from_remote(&http, &format!("{}/too_big.json", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidInput { .. }));
+        assert_eq!(manager.current().source, XConfigSource::EmbeddedFallback);
     }
 }

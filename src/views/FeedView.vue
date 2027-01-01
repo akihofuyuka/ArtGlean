@@ -96,6 +96,11 @@ let lastScrollY = 0
 let sentinelObserver: IntersectionObserver | null = null
 let gridResizeObserver: ResizeObserver | null = null
 let headerResizeObserver: ResizeObserver | null = null
+let scrollCheckRaf: number | null = null
+let autoChainCount = 0
+let isViewActive = true
+const PRELOAD_THRESHOLD_PX = 900
+const MAX_AUTO_CHAIN_WITHOUT_SCROLL = 2
 
 const currentArtistName = computed(() => {
   const a = feedStore.activeArtist
@@ -152,9 +157,51 @@ function updateGridColumns() {
   }
 }
 
+function canAutoLoad(): boolean {
+  return Boolean(
+    isViewActive &&
+      feedStore.activeArtist &&
+      feedStore.hasMore &&
+      !feedStore.loading &&
+      !feedStore.pausedByCircuitBreaker &&
+      !feedStore.error,
+  )
+}
+
+function isSentinelNearViewport(): boolean {
+  const el = sentinelRef.value
+  if (!el || typeof window === 'undefined') return false
+  const rect = el.getBoundingClientRect()
+  // Ignore when detached/hidden inside KeepAlive (rect all zeros)
+  if (rect.width === 0 && rect.height === 0 && rect.top === 0) return false
+  return rect.top <= window.innerHeight + PRELOAD_THRESHOLD_PX
+}
+
+function maybeTriggerAutoLoad(fromUserScroll: boolean) {
+  if (!canAutoLoad()) return
+  if (!isSentinelNearViewport()) return
+  if (!fromUserScroll) {
+    if (autoChainCount >= MAX_AUTO_CHAIN_WITHOUT_SCROLL) return
+    autoChainCount += 1
+  } else {
+    autoChainCount = 0
+  }
+  void feedStore.loadNextPage()
+}
+
+function scheduleScrollAutoLoadCheck() {
+  if (scrollCheckRaf !== null) return
+  scrollCheckRaf = window.requestAnimationFrame(() => {
+    scrollCheckRaf = null
+    maybeTriggerAutoLoad(true)
+  })
+}
+
 function handleWindowScroll() {
+  if (!isViewActive) return
   const y = window.scrollY
   showBackToTop.value = y > 700
+  autoChainCount = 0
 
   if (window.innerWidth < 768 && !feedStore.selectionMode) {
     const delta = y - lastScrollY
@@ -169,6 +216,7 @@ function handleWindowScroll() {
     headerHidden.value = false
   }
   lastScrollY = y
+  scheduleScrollAutoLoadCheck()
 }
 
 function scrollToTop() {
@@ -284,24 +332,23 @@ function toggleSidebar() {
   })
 }
 
+function handleManualLoadMore() {
+  autoChainCount = 0
+  void feedStore.loadNextPage()
+}
+
 function setupIntersectionObserver() {
   sentinelObserver?.disconnect()
   if (!sentinelRef.value) return
   sentinelObserver = new IntersectionObserver(
     (entries) => {
-      const hit = entries.some((e) => e.isIntersecting)
-      if (
-        hit &&
-        feedStore.activeArtist &&
-        feedStore.hasMore &&
-        !feedStore.loading &&
-        !feedStore.pausedByCircuitBreaker &&
-        !feedStore.error
-      ) {
-        void feedStore.loadNextPage()
+      if (entries.some((e) => e.isIntersecting)) {
+        maybeTriggerAutoLoad(false)
+      } else {
+        autoChainCount = 0
       }
     },
-    { rootMargin: '420px 0px' },
+    { rootMargin: `${PRELOAD_THRESHOLD_PX}px 0px` },
   )
   sentinelObserver.observe(sentinelRef.value)
 }
@@ -344,10 +391,30 @@ watch(
   () => [feedStore.error, feedStore.feedSessionKey],
   () => {
     errorDetailExpanded.value = false
+    autoChainCount = 0
+  },
+)
+watch(
+  () => feedStore.loading,
+  (loading, wasLoading) => {
+    if (wasLoading && !loading) {
+      void nextTick(() => {
+        window.setTimeout(() => maybeTriggerAutoLoad(false), 120)
+      })
+    }
+  },
+)
+watch(
+  () => feedStore.displayItems.length,
+  () => {
+    void nextTick(() => {
+      maybeTriggerAutoLoad(false)
+    })
   },
 )
 
 onMounted(async () => {
+  isViewActive = true
   window.addEventListener('scroll', handleWindowScroll, { passive: true })
   if (!artistsStore.loaded) {
     await artistsStore.refresh()
@@ -361,10 +428,12 @@ onMounted(async () => {
 })
 
 onDeactivated(() => {
+  isViewActive = false
   savedScrollY.value = window.scrollY
 })
 
 onActivated(async () => {
+  isViewActive = true
   await nextTick()
   updateGridColumns()
   setupHeaderResizeObserver()
@@ -375,6 +444,10 @@ onActivated(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', handleWindowScroll)
+  if (scrollCheckRaf !== null) {
+    window.cancelAnimationFrame(scrollCheckRaf)
+    scrollCheckRaf = null
+  }
   sentinelObserver?.disconnect()
   gridResizeObserver?.disconnect()
   headerResizeObserver?.disconnect()
@@ -625,6 +698,7 @@ onBeforeUnmount(() => {
             :use-resize-observer="true"
             :observe-children="true"
             :use-recycle="false"
+            @render-complete="maybeTriggerAutoLoad(false)"
           >
             <div
               v-for="(item, index) in feedStore.displayItems"
@@ -689,7 +763,7 @@ onBeforeUnmount(() => {
             v-else-if="feedStore.hasMore && !feedStore.pausedByCircuitBreaker"
             variant="tonal"
             size="sm"
-            @click="feedStore.loadNextPage()"
+            @click="handleManualLoadMore"
           >
             加载更多
           </Button>

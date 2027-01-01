@@ -45,6 +45,7 @@ export type ProxyConfig =
 export interface XConfigSnapshot {
   source: 'manualOverride' | 'remoteCache' | 'embeddedFallback'
   remoteUrl?: string
+  remoteVersion?: string
   config: {
     version: string
     updated_at?: string
